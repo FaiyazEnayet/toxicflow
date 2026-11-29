@@ -26,6 +26,35 @@
 //! quantities must be finite and nonnegative, before any conversion.
 //! A level that fails validation is never inserted; rejections are
 //! counted and the last one is visible through `OrderBook::validity()`.
+//!
+//! # Exact decimal conversion
+//!
+//! Prices that arrive as decimal strings must enter through
+//! `decimal_to_ticks` (or `TickFilter::to_ticks_decimal`), which parses
+//! the string with integer arithmetic only and never passes through
+//! `f64`. Routing the same string through `f64` first can land one
+//! tick off: "87654321.98765432" converts to 8765432198765431 ticks
+//! through `f64` and 8765432198765432 ticks exactly, and the f64
+//! float-noise tolerance accepts a genuine ninth decimal place at
+//! high prices ("10000000.000000001") that exact conversion rejects.
+//! The book entry points `from_snapshot_ticks` and
+//! `apply_diff_ticks` carry those exact ticks end to end.
+//!
+//! The `f64` entry points (`from_snapshot`, `apply_diff`) are kept
+//! for prices built by float arithmetic and for journal
+//! compatibility, where a price is already an `f64` and no decimal
+//! string exists. Their residual is documented, not hidden: an
+//! `f64` price cannot name every 1e-8 tick exactly, so wire data
+//! must use the decimal entry points.
+//!
+//! # Price ladder
+//!
+//! `PriceLadder` is a bounded alternative to the `BTreeMap` book:
+//! one slot per tick-size increment inside a fixed price band around
+//! a centre, so best bid/ask are array lookups instead of tree
+//! walks. A level outside the band is counted as overflow and never
+//! stored; the ladder is valid only while the market stays in band,
+//! which the caller checks through `overflow_rejected()`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -44,6 +73,132 @@ fn to_ticks(price: f64) -> i64 {
 
 fn from_ticks(ticks: i64) -> f64 {
     ticks as f64 / TICK_SCALE
+}
+
+/// What can go wrong parsing a plain decimal string exactly.
+/// Callers map these onto the price- or quantity-flavoured
+/// `TickError` variants.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DecimalProblem {
+    /// The string names NaN or an infinity.
+    NonFinite,
+    /// More than eight fractional digits: unrepresentable at 1e-8.
+    Unrepresentable,
+    /// Not a plain decimal number: no digits, an exponent, stray
+    /// characters, or surrounding whitespace.
+    Malformed,
+    /// The scaled value does not fit in an exact integer below 2^53.
+    Overflow,
+}
+
+/// Parse a plain decimal string into its exact 1e-8 scaled integer
+/// value using integer arithmetic only. No `f64` is involved, so a
+/// price exact in decimal converts exactly: "87654321.98765432" is
+/// 8765432198765432 ticks, where the f64 route lands one tick low,
+/// and "10000000.000000001" is rejected here while the f64
+/// float-noise tolerance accepts it at that magnitude.
+///
+/// Accepted forms: an optional `+`/`-` sign, digits, and an optional
+/// `.` with fractional digits ("5.", ".5" and "+100.25" are valid).
+/// Exponent notation, underscores, whitespace, and anything else is
+/// malformed. The returned value keeps its sign; callers apply the
+/// sign rule for their domain (prices must be positive, quantities
+/// must be non-negative).
+fn parse_decimal_scaled(s: &str) -> Result<i64, DecimalProblem> {
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+    ) {
+        return Err(DecimalProblem::NonFinite);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut negative = false;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        negative = bytes[i] == b'-';
+        i += 1;
+    }
+    let int_start = i;
+    let mut int_val: i64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        int_val = int_val
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((bytes[i] - b'0') as i64))
+            .ok_or(DecimalProblem::Overflow)?;
+        i += 1;
+    }
+    let int_digits = i - int_start;
+    let mut frac_val: i64 = 0;
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            if frac_digits < 8 {
+                frac_val = frac_val * 10 + (bytes[i] - b'0') as i64;
+            }
+            frac_digits += 1;
+            i += 1;
+        }
+    }
+    if i != bytes.len() {
+        return Err(DecimalProblem::Malformed);
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return Err(DecimalProblem::Malformed);
+    }
+    if frac_digits > 8 {
+        return Err(DecimalProblem::Unrepresentable);
+    }
+    for _ in frac_digits..8 {
+        frac_val *= 10;
+    }
+    let scaled_int = int_val
+        .checked_mul(100_000_000)
+        .ok_or(DecimalProblem::Overflow)?;
+    let mut ticks = scaled_int
+        .checked_add(frac_val)
+        .ok_or(DecimalProblem::Overflow)?;
+    if ticks >= MAX_SCALED as i64 {
+        return Err(DecimalProblem::Overflow);
+    }
+    if negative {
+        ticks = -ticks;
+    }
+    Ok(ticks)
+}
+
+/// Convert a decimal price string to exact internal ticks, parsing
+/// the string exactly (see `parse_decimal_scaled`). This is the
+/// entry point for wire data: prices that arrive as decimal strings
+/// must come through here, never through `f64`, or the one-tick
+/// error above returns.
+pub fn decimal_to_ticks(price: &str) -> Result<i64, TickError> {
+    let ticks = parse_decimal_scaled(price).map_err(|p| match p {
+        DecimalProblem::NonFinite => TickError::NonFinitePrice,
+        DecimalProblem::Unrepresentable => TickError::UnrepresentablePrice,
+        DecimalProblem::Malformed => TickError::MalformedPrice,
+        DecimalProblem::Overflow => TickError::PriceOverflow,
+    })?;
+    if ticks <= 0 {
+        return Err(TickError::NonPositivePrice);
+    }
+    Ok(ticks)
+}
+
+/// Parse a decimal quantity string exactly to its 1e-8 scaled
+/// integer value, validating finiteness and representability. The
+/// sign is kept: callers reject a negative value. The returned
+/// integer converts back to the f64 magnitude as
+/// `scaled as f64 / 1e8`; quantities stay f64 magnitudes by design,
+/// only prices are stored as exact ticks.
+pub fn decimal_qty_to_scaled(qty: &str) -> Result<i64, TickError> {
+    parse_decimal_scaled(qty).map_err(|p| match p {
+        DecimalProblem::NonFinite => TickError::NonFiniteQty,
+        DecimalProblem::Unrepresentable => TickError::UnrepresentableQty,
+        DecimalProblem::Malformed => TickError::MalformedQty,
+        DecimalProblem::Overflow => TickError::UnrepresentableQty,
+    })
 }
 
 /// True when `scaled` (a price or quantity times 1e8) is within float
@@ -90,6 +245,9 @@ pub enum TickError {
     /// Price has more than eight decimal places and cannot be stored
     /// exactly at the internal 1e-8 scale.
     UnrepresentablePrice,
+    /// Price string is not a plain decimal number (no digits, an
+    /// exponent, stray characters, or surrounding whitespace).
+    MalformedPrice,
     /// Price is representable at 1e-8 but is not an exact multiple of
     /// the symbol tick size.
     OffTick { price: f64, tick_size: f64 },
@@ -101,6 +259,8 @@ pub enum TickError {
     /// Quantity has more than eight decimal places and cannot be
     /// stored exactly at the internal 1e-8 scale.
     UnrepresentableQty,
+    /// Quantity string is not a plain decimal number.
+    MalformedQty,
     /// Quantity is not an exact multiple of the lot step.
     OffLotStep { qty: f64, step_size: f64 },
     /// Quantity is positive but below the minimum quantity.
@@ -121,6 +281,9 @@ impl fmt::Display for TickError {
             TickError::UnrepresentablePrice => {
                 write!(f, "price has more than eight decimal places")
             }
+            TickError::MalformedPrice => {
+                write!(f, "price is not a plain decimal number")
+            }
             TickError::OffTick { price, tick_size } => write!(
                 f,
                 "price {price} is not a multiple of tick size {tick_size}"
@@ -129,6 +292,9 @@ impl fmt::Display for TickError {
             TickError::NegativeQty => write!(f, "quantity is negative"),
             TickError::UnrepresentableQty => {
                 write!(f, "quantity has more than eight decimal places")
+            }
+            TickError::MalformedQty => {
+                write!(f, "quantity is not a plain decimal number")
             }
             TickError::OffLotStep { qty, step_size } => write!(
                 f,
@@ -282,6 +448,53 @@ impl TickFilter {
             });
         }
         Ok(ticks)
+    }
+
+    /// Convert a decimal price string to internal ticks exactly,
+    /// enforcing the filter. The string is parsed with integer
+    /// arithmetic only (see `decimal_to_ticks`), so a price exact in
+    /// decimal lands on its true tick, and the off-tick check is an
+    /// exact integer remainder, not a float comparison.
+    pub fn to_ticks_decimal(&self, price: &str) -> Result<i64, TickError> {
+        let ticks = decimal_to_ticks(price)?;
+        let tick_ticks = scale_to_ticks(self.tick_size).expect("filter validated at construction");
+        if ticks % tick_ticks != 0 {
+            return Err(TickError::OffTick {
+                price: from_ticks(ticks),
+                tick_size: self.tick_size,
+            });
+        }
+        Ok(ticks)
+    }
+
+    /// Validate a decimal quantity string against the lot rule,
+    /// exactly: the string must parse as a plain decimal with at
+    /// most eight fractional digits, be non-negative, an exact
+    /// multiple of the step, and at least the minimum quantity when
+    /// positive. Zero is allowed (in a diff it removes the level).
+    pub fn check_qty_decimal(&self, qty: &str) -> Result<(), TickError> {
+        let scaled = decimal_qty_to_scaled(qty)?;
+        if scaled < 0 {
+            return Err(TickError::NegativeQty);
+        }
+        if scaled == 0 {
+            return Ok(());
+        }
+        let step_ticks = scale_to_ticks(self.step_size).expect("filter validated at construction");
+        if scaled % step_ticks != 0 {
+            return Err(TickError::OffLotStep {
+                qty: from_ticks(scaled),
+                step_size: self.step_size,
+            });
+        }
+        let min_ticks = scale_to_ticks(self.min_qty).expect("filter validated at construction");
+        if scaled < min_ticks {
+            return Err(TickError::BelowMinQty {
+                qty: from_ticks(scaled),
+                min_qty: self.min_qty,
+            });
+        }
+        Ok(())
     }
 
     /// Validate a quantity against the lot rule. Zero is allowed (in a
@@ -484,6 +697,44 @@ impl OrderBook {
         }
     }
 
+    /// Validate exact ticks and a quantity: ticks must be positive
+    /// and, with a filter attached, an exact multiple of the tick
+    /// size; the quantity follows the filter lot rule (or, without a
+    /// filter, finiteness and non-negativity).
+    fn validate_ticks_qty(&self, ticks: i64, qty: f64) -> Result<(), TickError> {
+        if ticks <= 0 {
+            return Err(TickError::NonPositivePrice);
+        }
+        if let Some(f) = self.filter {
+            let tick_ticks = scale_to_ticks(f.tick_size).expect("filter validated at construction");
+            if ticks % tick_ticks != 0 {
+                return Err(TickError::OffTick {
+                    price: from_ticks(ticks),
+                    tick_size: f.tick_size,
+                });
+            }
+            f.check_qty(qty)
+        } else {
+            check_qty_unfiltered(qty)
+        }
+    }
+
+    /// Validate one exact-tick snapshot level. Zero quantity drops
+    /// the level silently, as before; any other failure is counted
+    /// and the level is skipped.
+    fn checked_level_ticks(&mut self, ticks: i64, qty: f64) -> Option<(i64, f64)> {
+        if qty == 0.0 {
+            return None;
+        }
+        match self.validate_ticks_qty(ticks, qty) {
+            Ok(()) => Some((ticks, qty)),
+            Err(e) => {
+                self.reject(e);
+                None
+            }
+        }
+    }
+
     /// Load a REST snapshot. `bids`/`asks` are (price, qty) pairs.
     /// Levels that fail validation are never inserted and are counted;
     /// see `validity()`.
@@ -499,52 +750,61 @@ impl OrderBook {
         self.last_id = last_id;
     }
 
-    /// Apply one depthUpdate. `bids`/`asks` are (price, qty) level updates;
-    /// a zero quantity removes the level. Levels that fail validation
-    /// are skipped and counted; the valid remainder still applies.
-    pub fn apply_diff(
-        &mut self,
-        u_first: i64,
-        u_last: i64,
-        bids: &[(f64, f64)],
-        asks: &[(f64, f64)],
-    ) -> SyncResult {
+    /// Load a snapshot whose prices are already exact ticks (from
+    /// `decimal_to_ticks` or `TickFilter::to_ticks_decimal`). The tick
+    /// path never passes a price through `f64`, so a price exact in
+    /// decimal lands on its true tick. Validation is the same as the
+    /// `f64` path: invalid levels are never inserted and are counted.
+    pub fn from_snapshot_ticks(&mut self, bids: &[(i64, f64)], asks: &[(i64, f64)], last_id: i64) {
+        self.bids = bids
+            .iter()
+            .filter_map(|(t, q)| self.checked_level_ticks(*t, *q))
+            .collect();
+        self.asks = asks
+            .iter()
+            .filter_map(|(t, q)| self.checked_level_ticks(*t, *q))
+            .collect();
+        self.last_id = last_id;
+    }
+
+    /// Sequence check shared by the `f64` and tick diff paths:
+    /// `Some(Stale)` or `Some(Gap)` (counters updated) when the event
+    /// does not continue the stream, `None` when it applies.
+    fn check_ids(&mut self, u_first: i64, u_last: i64) -> Option<SyncResult> {
         if u_last < self.last_id {
             self.stale_seen += 1;
-            return SyncResult::Stale;
+            return Some(SyncResult::Stale);
         }
         if u_first > self.last_id + 1 {
             self.gaps_seen += 1;
             self.ids_missed += (u_first - self.last_id - 1) as u64;
-            return SyncResult::Gap;
+            return Some(SyncResult::Gap);
         }
+        None
+    }
+
+    /// Apply already-validated tick levels after the sequence check:
+    /// a zero quantity removes the level, otherwise the level is
+    /// inserted. Rejections counted here were found during
+    /// conversion or validation; the valid remainder still applies.
+    fn apply_ticks_inner(
+        &mut self,
+        u_first: i64,
+        u_last: i64,
+        bids: &[(i64, f64)],
+        asks: &[(i64, f64)],
+        rejections: Vec<TickError>,
+    ) -> SyncResult {
         // Ids this event covers for the first time: its own span past
         // the previous baseline, so a redelivery counts nothing twice
         // and the first event after construction counts only its span.
         let new_ids = (u_last - self.last_id.max(u_first - 1)).max(0) as u64;
-        // Validate through the free functions (the loop holds a
-        // mutable borrow of each side map) and count rejections after.
-        let filter = self.filter;
-        let mut rejections: Vec<TickError> = Vec::new();
         for (book, levels) in [(&mut self.bids, bids), (&mut self.asks, asks)] {
-            for (price, qty) in levels {
+            for (ticks, qty) in levels {
                 if *qty == 0.0 {
-                    // Removal: the price still has to name a level.
-                    // An unconvertible price names none, so it is a
-                    // counted rejection rather than a removal.
-                    match convert_price_with(filter, *price) {
-                        Ok(t) => {
-                            book.remove(&t);
-                        }
-                        Err(e) => rejections.push(e),
-                    }
+                    book.remove(ticks);
                 } else {
-                    match convert_with(filter, *price, *qty) {
-                        Ok(t) => {
-                            book.insert(t, *qty);
-                        }
-                        Err(e) => rejections.push(e),
-                    }
+                    book.insert(*ticks, *qty);
                 }
             }
         }
@@ -555,6 +815,77 @@ impl OrderBook {
         self.applied_events += 1;
         self.last_id = u_last;
         SyncResult::Applied
+    }
+
+    /// Apply one depthUpdate. `bids`/`asks` are (price, qty) level updates;
+    /// a zero quantity removes the level. Levels that fail validation
+    /// are skipped and counted; the valid remainder still applies.
+    pub fn apply_diff(
+        &mut self,
+        u_first: i64,
+        u_last: i64,
+        bids: &[(f64, f64)],
+        asks: &[(f64, f64)],
+    ) -> SyncResult {
+        if let Some(r) = self.check_ids(u_first, u_last) {
+            return r;
+        }
+        // Convert through the free functions (the loop holds a
+        // mutable borrow of each side map) and count rejections after.
+        let filter = self.filter;
+        let mut rejections: Vec<TickError> = Vec::new();
+        let mut bids_t: Vec<(i64, f64)> = Vec::with_capacity(bids.len());
+        let mut asks_t: Vec<(i64, f64)> = Vec::with_capacity(asks.len());
+        for (out, levels) in [(&mut bids_t, bids), (&mut asks_t, asks)] {
+            for (price, qty) in levels {
+                if *qty == 0.0 {
+                    // Removal: the price still has to name a level.
+                    // An unconvertible price names none, so it is a
+                    // counted rejection rather than a removal.
+                    match convert_price_with(filter, *price) {
+                        Ok(t) => out.push((t, 0.0)),
+                        Err(e) => rejections.push(e),
+                    }
+                } else {
+                    match convert_with(filter, *price, *qty) {
+                        Ok(t) => out.push((t, *qty)),
+                        Err(e) => rejections.push(e),
+                    }
+                }
+            }
+        }
+        self.apply_ticks_inner(u_first, u_last, &bids_t, &asks_t, rejections)
+    }
+
+    /// Apply one depthUpdate whose prices are already exact ticks
+    /// (from `decimal_to_ticks` or `TickFilter::to_ticks_decimal`).
+    /// Same sequence and validation rules as `apply_diff`; the tick
+    /// path never passes a price through `f64`.
+    pub fn apply_diff_ticks(
+        &mut self,
+        u_first: i64,
+        u_last: i64,
+        bids: &[(i64, f64)],
+        asks: &[(i64, f64)],
+    ) -> SyncResult {
+        if let Some(r) = self.check_ids(u_first, u_last) {
+            return r;
+        }
+        let mut rejections: Vec<TickError> = Vec::new();
+        let mut bids_t: Vec<(i64, f64)> = Vec::with_capacity(bids.len());
+        let mut asks_t: Vec<(i64, f64)> = Vec::with_capacity(asks.len());
+        for (out, levels) in [(&mut bids_t, bids), (&mut asks_t, asks)] {
+            for (ticks, qty) in levels {
+                // A removal carries no quantity rule, but the ticks
+                // still have to name a level; a quantity of zero
+                // passes `validate_ticks_qty` either way.
+                match self.validate_ticks_qty(*ticks, *qty) {
+                    Ok(()) => out.push((*ticks, *qty)),
+                    Err(e) => rejections.push(e),
+                }
+            }
+        }
+        self.apply_ticks_inner(u_first, u_last, &bids_t, &asks_t, rejections)
     }
 
     /// Apply a depth update that starts past the last applied id, taking
@@ -573,6 +904,18 @@ impl OrderBook {
         self.apply_diff(u_first, u_last, bids, asks)
     }
 
+    /// Tick-path form of `apply_diff_baseline`.
+    pub fn apply_diff_baseline_ticks(
+        &mut self,
+        u_first: i64,
+        u_last: i64,
+        bids: &[(i64, f64)],
+        asks: &[(i64, f64)],
+    ) -> SyncResult {
+        self.last_id = u_first - 1;
+        self.apply_diff_ticks(u_first, u_last, bids, asks)
+    }
+
     pub fn best_bid(&self) -> Option<(f64, f64)> {
         self.bids
             .iter()
@@ -582,6 +925,17 @@ impl OrderBook {
 
     pub fn best_ask(&self) -> Option<(f64, f64)> {
         self.asks.iter().next().map(|(t, q)| (from_ticks(*t), *q))
+    }
+
+    /// Best bid as exact (ticks, qty). Same value as `best_bid`,
+    /// without the round-trip through `f64`.
+    pub fn best_bid_ticks(&self) -> Option<(i64, f64)> {
+        self.bids.iter().next_back().map(|(t, q)| (*t, *q))
+    }
+
+    /// Best ask as exact (ticks, qty).
+    pub fn best_ask_ticks(&self) -> Option<(i64, f64)> {
+        self.asks.iter().next().map(|(t, q)| (*t, *q))
     }
 
     pub fn midprice(&self) -> Option<f64> {
@@ -651,6 +1005,392 @@ impl OrderBook {
         self.asks
             .iter()
             .map(|(t, q)| (from_ticks(*t), *q))
+            .collect()
+    }
+
+    /// Bid levels as exact (ticks, qty), ascending by price.
+    pub fn bid_levels_ticks(&self) -> Vec<(i64, f64)> {
+        self.bids.iter().map(|(t, q)| (*t, *q)).collect()
+    }
+
+    /// Ask levels as exact (ticks, qty), ascending by price.
+    pub fn ask_levels_ticks(&self) -> Vec<(i64, f64)> {
+        self.asks.iter().map(|(t, q)| (*t, *q)).collect()
+    }
+}
+
+/// A bounded price ladder: one slot per tick-size increment inside a
+/// fixed price band, as an alternative to the `BTreeMap` book.
+///
+/// Slots are indexed by tick-size units, not by 1e-8 ticks, so the
+/// band stays small: with a 0.01 tick and 20,000 slots the band is
+/// $200 wide. The ladder is built from a per-symbol `TickFilter`,
+/// which supplies the tick size and the lot rule, and a centre price
+/// the band is centred on.
+///
+/// A level outside the band is counted as overflow and never stored,
+/// so the ladder is only a faithful book while the market stays in
+/// band; the caller must check `overflow_rejected()`. Within the
+/// band the ladder and the `BTreeMap` book apply the same rules
+/// (same sequence checks, same validation, same rejection counting)
+/// and must agree on every touch.
+#[derive(Debug, Clone)]
+pub struct PriceLadder {
+    filter: TickFilter,
+    /// Tick size in 1e-8 units; one ladder slot per unit.
+    tick_ticks: i64,
+    /// Absolute slot index of `bids[0]` / `asks[0]`.
+    base_slot: i64,
+    bids: Vec<Option<f64>>,
+    asks: Vec<Option<f64>>,
+    best_bid_slot: Option<i64>,
+    best_ask_slot: Option<i64>,
+    pub last_id: i64,
+    invalid_rejected: u64,
+    overflow_rejected: u64,
+    gaps_seen: u64,
+    stale_seen: u64,
+    applied_events: u64,
+    ids_applied: u64,
+    ids_missed: u64,
+    last_rejection: Option<TickError>,
+}
+
+impl PriceLadder {
+    /// Build an empty ladder centred on `center_ticks` with
+    /// `capacity_slots` slots per side. The centre should be
+    /// on-tick; an off-centre value still works (slots are computed
+    /// with Euclidean division) but the band edges shift by up to
+    /// one tick.
+    pub fn new(filter: TickFilter, center_ticks: i64, capacity_slots: usize) -> Self {
+        assert!(capacity_slots > 0, "ladder capacity must be positive");
+        let tick_ticks =
+            scale_to_ticks(filter.tick_size).expect("filter validated at construction");
+        let center_slot = center_ticks.div_euclid(tick_ticks);
+        let base_slot = center_slot - (capacity_slots / 2) as i64;
+        Self {
+            filter,
+            tick_ticks,
+            base_slot,
+            bids: vec![None; capacity_slots],
+            asks: vec![None; capacity_slots],
+            best_bid_slot: None,
+            best_ask_slot: None,
+            last_id: -1,
+            invalid_rejected: 0,
+            overflow_rejected: 0,
+            gaps_seen: 0,
+            stale_seen: 0,
+            applied_events: 0,
+            ids_applied: 0,
+            ids_missed: 0,
+            last_rejection: None,
+        }
+    }
+
+    /// The attached tick filter (tick size, lot step, minimum
+    /// quantity).
+    pub fn tick_filter(&self) -> TickFilter {
+        self.filter
+    }
+
+    /// Levels rejected by validation since construction.
+    pub fn invalid_rejected(&self) -> u64 {
+        self.invalid_rejected
+    }
+
+    /// Levels outside the band since construction, never stored.
+    pub fn overflow_rejected(&self) -> u64 {
+        self.overflow_rejected
+    }
+
+    /// The most recent validation rejection, if any.
+    pub fn last_rejection(&self) -> Option<TickError> {
+        self.last_rejection
+    }
+
+    /// Sequence gaps seen since construction.
+    pub fn gaps_seen(&self) -> u64 {
+        self.gaps_seen
+    }
+
+    /// Stale events seen since construction.
+    pub fn stale_seen(&self) -> u64 {
+        self.stale_seen
+    }
+
+    /// Events applied since construction.
+    pub fn applied_events(&self) -> u64 {
+        self.applied_events
+    }
+
+    fn reject(&mut self, e: TickError) {
+        self.invalid_rejected += 1;
+        self.last_rejection = Some(e);
+    }
+
+    /// Slot index for exact ticks, or `None` when the price is
+    /// outside the band.
+    fn slot_of(&self, ticks: i64) -> Option<usize> {
+        let slot = ticks.div_euclid(self.tick_ticks);
+        let idx = slot - self.base_slot;
+        if idx < 0 || idx as usize >= self.bids.len() {
+            None
+        } else {
+            Some(idx as usize)
+        }
+    }
+
+    /// Validate exact ticks and a quantity under the filter. Ticks
+    /// must be positive and an exact multiple of the tick size; the
+    /// quantity follows the lot rule.
+    fn validate(&self, ticks: i64, qty: f64) -> Result<(), TickError> {
+        if ticks <= 0 {
+            return Err(TickError::NonPositivePrice);
+        }
+        if ticks % self.tick_ticks != 0 {
+            return Err(TickError::OffTick {
+                price: from_ticks(ticks),
+                tick_size: self.filter.tick_size,
+            });
+        }
+        self.filter.check_qty(qty)
+    }
+
+    /// Insert or remove one validated level. A zero quantity removes
+    /// the level; anything else sets it. Returns false when the price
+    /// is outside the band (counted by the caller as overflow).
+    fn put(&mut self, side_bids: bool, ticks: i64, qty: f64) -> bool {
+        let Some(idx) = self.slot_of(ticks) else {
+            return false;
+        };
+        let slot = ticks.div_euclid(self.tick_ticks);
+        let removed_best = if qty == 0.0 {
+            let slots = if side_bids {
+                &mut self.bids
+            } else {
+                &mut self.asks
+            };
+            slots[idx] = None;
+            let best = if side_bids {
+                self.best_bid_slot
+            } else {
+                self.best_ask_slot
+            };
+            best == Some(slot)
+        } else {
+            let slots = if side_bids {
+                &mut self.bids
+            } else {
+                &mut self.asks
+            };
+            slots[idx] = Some(qty);
+            let best = if side_bids {
+                &mut self.best_bid_slot
+            } else {
+                &mut self.best_ask_slot
+            };
+            *best = Some(match *best {
+                None => slot,
+                Some(b) if side_bids => b.max(slot),
+                Some(b) => b.min(slot),
+            });
+            false
+        };
+        if removed_best {
+            let next = self.rescan(side_bids);
+            if side_bids {
+                self.best_bid_slot = next;
+            } else {
+                self.best_ask_slot = next;
+            }
+        }
+        true
+    }
+
+    /// Find the next occupied slot after removing the best: scan down
+    /// for bids (best is the highest slot), up for asks. Returns the
+    /// absolute slot index. A rescan only follows a removal of the
+    /// best level, and the vector is small (capacity slots).
+    fn rescan(&self, side_bids: bool) -> Option<i64> {
+        let slots = if side_bids { &self.bids } else { &self.asks };
+        let pos = if side_bids {
+            slots.iter().rposition(|s| s.is_some())
+        } else {
+            slots.iter().position(|s| s.is_some())
+        };
+        pos.map(|i| self.slot_at(i))
+    }
+
+    /// Absolute slot index of the vector position `i`.
+    fn slot_at(&self, i: usize) -> i64 {
+        self.base_slot + i as i64
+    }
+
+    /// Load a snapshot whose prices are already exact ticks. Same
+    /// rules as `OrderBook::from_snapshot_ticks`: zero quantity drops
+    /// the level silently, other failures are counted, and levels
+    /// outside the band are counted as overflow and never stored.
+    pub fn from_snapshot_ticks(&mut self, bids: &[(i64, f64)], asks: &[(i64, f64)], last_id: i64) {
+        self.bids.fill(None);
+        self.asks.fill(None);
+        self.best_bid_slot = None;
+        self.best_ask_slot = None;
+        for (side_bids, levels) in [(true, bids), (false, asks)] {
+            for (ticks, qty) in levels {
+                if *qty == 0.0 {
+                    continue;
+                }
+                match self.validate(*ticks, *qty) {
+                    Ok(()) => {
+                        if !self.put(side_bids, *ticks, *qty) {
+                            self.overflow_rejected += 1;
+                        }
+                    }
+                    Err(e) => self.reject(e),
+                }
+            }
+        }
+        self.last_id = last_id;
+    }
+
+    /// Sequence check: `Some(Stale)` or `Some(Gap)` (counters
+    /// updated) when the event does not continue the stream, `None`
+    /// when it applies. Same rule as `OrderBook`.
+    fn check_ids(&mut self, u_first: i64, u_last: i64) -> Option<SyncResult> {
+        if u_last < self.last_id {
+            self.stale_seen += 1;
+            return Some(SyncResult::Stale);
+        }
+        if u_first > self.last_id + 1 {
+            self.gaps_seen += 1;
+            self.ids_missed += (u_first - self.last_id - 1) as u64;
+            return Some(SyncResult::Gap);
+        }
+        None
+    }
+
+    /// Apply one depthUpdate whose prices are already exact ticks.
+    /// Same sequence and validation rules as
+    /// `OrderBook::apply_diff_ticks`; levels outside the band are
+    /// counted as overflow and never stored.
+    pub fn apply_diff_ticks(
+        &mut self,
+        u_first: i64,
+        u_last: i64,
+        bids: &[(i64, f64)],
+        asks: &[(i64, f64)],
+    ) -> SyncResult {
+        if let Some(r) = self.check_ids(u_first, u_last) {
+            return r;
+        }
+        let new_ids = (u_last - self.last_id.max(u_first - 1)).max(0) as u64;
+        for (side_bids, levels) in [(true, bids), (false, asks)] {
+            for (ticks, qty) in levels {
+                // A removal carries no quantity rule, but the ticks
+                // still have to name a level; zero passes `validate`
+                // either way.
+                match self.validate(*ticks, *qty) {
+                    Ok(()) => {
+                        if !self.put(side_bids, *ticks, *qty) {
+                            self.overflow_rejected += 1;
+                        }
+                    }
+                    Err(e) => self.reject(e),
+                }
+            }
+        }
+        self.ids_applied += new_ids;
+        self.applied_events += 1;
+        self.last_id = u_last;
+        SyncResult::Applied
+    }
+
+    /// Tick-path form of the baseline apply: the update starts past
+    /// the last applied id and is taken as the new baseline.
+    pub fn apply_diff_baseline_ticks(
+        &mut self,
+        u_first: i64,
+        u_last: i64,
+        bids: &[(i64, f64)],
+        asks: &[(i64, f64)],
+    ) -> SyncResult {
+        self.last_id = u_first - 1;
+        self.apply_diff_ticks(u_first, u_last, bids, asks)
+    }
+
+    /// Best bid as exact (ticks, qty).
+    pub fn best_bid_ticks(&self) -> Option<(i64, f64)> {
+        let slot = self.best_bid_slot?;
+        let idx = (slot - self.base_slot) as usize;
+        self.bids[idx].map(|q| (slot * self.tick_ticks, q))
+    }
+
+    /// Best ask as exact (ticks, qty).
+    pub fn best_ask_ticks(&self) -> Option<(i64, f64)> {
+        let slot = self.best_ask_slot?;
+        let idx = (slot - self.base_slot) as usize;
+        self.asks[idx].map(|q| (slot * self.tick_ticks, q))
+    }
+
+    /// Best bid as (price, qty).
+    pub fn best_bid(&self) -> Option<(f64, f64)> {
+        self.best_bid_ticks().map(|(t, q)| (from_ticks(t), q))
+    }
+
+    /// Best ask as (price, qty).
+    pub fn best_ask(&self) -> Option<(f64, f64)> {
+        self.best_ask_ticks().map(|(t, q)| (from_ticks(t), q))
+    }
+
+    /// (bid_px, bid_sz, ask_px, ask_sz) at the touch.
+    pub fn touch(&self) -> Option<(f64, f64, f64, f64)> {
+        match (self.best_bid(), self.best_ask()) {
+            (Some((bp, bq)), Some((ap, aq))) => Some((bp, bq, ap, aq)),
+            _ => None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.bids.iter().filter(|s| s.is_some()).count()
+            + self.asks.iter().filter(|s| s.is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.best_bid_slot.is_none() && self.best_ask_slot.is_none()
+    }
+
+    /// Bid levels as exact (ticks, qty), ascending by price.
+    pub fn bid_levels_ticks(&self) -> Vec<(i64, f64)> {
+        self.bids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.map(|q| (self.slot_at(i) * self.tick_ticks, q)))
+            .collect()
+    }
+
+    /// Ask levels as exact (ticks, qty), ascending by price.
+    pub fn ask_levels_ticks(&self) -> Vec<(i64, f64)> {
+        self.asks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.map(|q| (self.slot_at(i) * self.tick_ticks, q)))
+            .collect()
+    }
+
+    /// Bid levels as (price, qty), ascending by price.
+    pub fn bid_levels(&self) -> Vec<(f64, f64)> {
+        self.bid_levels_ticks()
+            .into_iter()
+            .map(|(t, q)| (from_ticks(t), q))
+            .collect()
+    }
+
+    /// Ask levels as (price, qty), ascending by price.
+    pub fn ask_levels(&self) -> Vec<(f64, f64)> {
+        self.ask_levels_ticks()
+            .into_iter()
+            .map(|(t, q)| (from_ticks(t), q))
             .collect()
     }
 }

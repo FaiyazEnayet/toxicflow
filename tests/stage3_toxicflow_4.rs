@@ -311,3 +311,693 @@ fn stage3_toxicflow_4_build_dataset_valid_prefix_matches_reference() {
         assert_eq!(a.target, b.target);
     }
 }
+
+// Stage 3 toxicflow TF4: exact decimal-to-tick conversion and book
+// structures.
+//
+// Integer map keys used to originate from f64 parsing against a
+// hard-coded 1e8 scale, so a price exact in decimal could land one
+// tick off, and a value with a genuine ninth decimal place could
+// pass the float-noise tolerance at high prices. The fix is a
+// validated decimal-to-tick conversion that parses the price string
+// exactly (integer arithmetic only, no f64), using per-symbol
+// instrument metadata (tick size, lot step, minimum quantity), plus
+// a bounded price ladder book compared against the BTreeMap book
+// over the same journal trace. The trade path no longer substitutes
+// 0.0 for an unparsable price or quantity.
+//
+// The legacy f64 book entry points are kept for float-built prices
+// and journal compatibility; exactness for wire data requires the
+// decimal entry points below.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use toxicflow::booksync::parse_level_pair_ticks;
+use toxicflow::orderbook::{decimal_to_ticks, OrderBook, PriceLadder, TickError, TickFilter};
+use toxicflow::replay::replay;
+use toxicflow::storage::JournalRecord;
+
+/// Counting allocator for the benchmark: counts heap allocations
+/// (calls and bytes) inside the measured apply loops only. The
+/// counters are reset immediately before each loop and read
+/// immediately after, so the counts cover the book apply path plus
+/// the small per-event vectors the driver builds.
+struct CountingAllocator;
+
+static ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
+static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout)
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+
+fn reset_alloc_counters() {
+    ALLOC_CALLS.store(0, Ordering::Relaxed);
+    ALLOC_BYTES.store(0, Ordering::Relaxed);
+}
+
+fn alloc_counters() -> (u64, u64) {
+    (
+        ALLOC_CALLS.load(Ordering::Relaxed),
+        ALLOC_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+#[test]
+fn stage3_toxicflow_4_decimal_known_answers_exact() {
+    // The two known-answer cases from issue #92.
+    assert_eq!(
+        decimal_to_ticks("87654321.98765432"),
+        Ok(8_765_432_198_765_432)
+    );
+    assert_eq!(
+        decimal_to_ticks("10000000.000000001"),
+        Err(TickError::UnrepresentablePrice)
+    );
+    // Further exact values, including the finest representable tick.
+    assert_eq!(decimal_to_ticks("0.01"), Ok(1_000_000));
+    assert_eq!(decimal_to_ticks("100.005"), Ok(10_000_500_000));
+    assert_eq!(decimal_to_ticks("0.00000001"), Ok(1));
+    assert_eq!(decimal_to_ticks("67890.12"), Ok(6_789_012_000_000));
+    assert_eq!(decimal_to_ticks("1.00000001"), Ok(100_000_001));
+    assert_eq!(decimal_to_ticks("5."), Ok(500_000_000));
+    assert_eq!(decimal_to_ticks(".5"), Ok(50_000_000));
+    assert_eq!(decimal_to_ticks("+100.25"), Ok(10_025_000_000));
+    assert_eq!(decimal_to_ticks("100"), Ok(10_000_000_000));
+}
+
+#[test]
+fn stage3_toxicflow_4_decimal_rejects_invalid_inputs() {
+    for s in [
+        "NaN",
+        "nan",
+        "inf",
+        "-inf",
+        "Infinity",
+        "-5",
+        "-0.01",
+        "0",
+        "0.0",
+        "0.00000000",
+        "",
+        "abc",
+        "1e5",
+        "1E-8",
+        "12.34.56",
+        " 100.0",
+        "100.0 ",
+        "--1",
+        ".",
+        "+",
+        "-",
+        "99999999999999999.0",
+        "10000000.000000001",
+        "1.0000000001",
+    ] {
+        assert!(
+            decimal_to_ticks(s).is_err(),
+            "{s:?} must be rejected, got {:?}",
+            decimal_to_ticks(s)
+        );
+    }
+    // The overflow case names its reason; the rest are malformed,
+    // non-finite, non-positive, or unrepresentable.
+    assert_eq!(
+        decimal_to_ticks("99999999999999999.0"),
+        Err(TickError::PriceOverflow)
+    );
+    assert_eq!(decimal_to_ticks("NaN"), Err(TickError::NonFinitePrice));
+    assert_eq!(decimal_to_ticks("inf"), Err(TickError::NonFinitePrice));
+    assert_eq!(decimal_to_ticks("-5"), Err(TickError::NonPositivePrice));
+    assert_eq!(decimal_to_ticks("0"), Err(TickError::NonPositivePrice));
+    assert_eq!(decimal_to_ticks("abc"), Err(TickError::MalformedPrice));
+    assert_eq!(decimal_to_ticks("1e5"), Err(TickError::MalformedPrice));
+}
+
+#[test]
+fn stage3_toxicflow_4_f64_route_loses_one_tick_on_known_answer() {
+    // Pins the defect the decimal conversion fixes: the same decimal
+    // string routed through f64 lands one tick low, while the exact
+    // decimal conversion lands on the true tick.
+    let s = "87654321.98765432";
+    let f64_ticks = (s.parse::<f64>().unwrap() * 1e8).round() as i64;
+    assert_eq!(f64_ticks, 8_765_432_198_765_431);
+    assert_eq!(decimal_to_ticks(s), Ok(8_765_432_198_765_432));
+    // And the f64 float-noise tolerance accepts a genuine ninth
+    // decimal place at this magnitude, while exact conversion
+    // rejects it.
+    let s2 = "10000000.000000001";
+    let scaled = s2.parse::<f64>().unwrap() * 1e8;
+    assert!(
+        (scaled - scaled.round()).abs() <= (scaled.abs() * 1.8e-15).max(1e-6),
+        "f64 tolerance must accept the ninth decimal place (the defect)"
+    );
+    assert_eq!(decimal_to_ticks(s2), Err(TickError::UnrepresentablePrice));
+}
+
+#[test]
+fn stage3_toxicflow_4_filter_decimal_rejects_off_tick() {
+    let btc = TickFilter::btc_usdt();
+    assert_eq!(btc.to_ticks_decimal("100.00"), Ok(10_000_000_000));
+    assert_eq!(btc.to_ticks_decimal("67890.12"), Ok(6_789_012_000_000));
+    assert_eq!(
+        btc.to_ticks_decimal("100.005"),
+        Err(TickError::OffTick {
+            price: 100.005,
+            tick_size: 0.01,
+        })
+    );
+    assert_eq!(
+        btc.to_ticks_decimal("10000000.000000001"),
+        Err(TickError::UnrepresentablePrice)
+    );
+    // The finest filter accepts every representable price.
+    assert_eq!(
+        TickFilter::finest().to_ticks_decimal("100.005"),
+        Ok(10_000_500_000)
+    );
+    // Quantity strings are validated exactly too: NaN, negative,
+    // off-lot-step, below-minimum, and ninth-decimal quantities fail.
+    assert!(btc.check_qty_decimal("0.001").is_ok());
+    assert!(btc.check_qty_decimal("0").is_ok());
+    assert_eq!(btc.check_qty_decimal("NaN"), Err(TickError::NonFiniteQty));
+    assert_eq!(btc.check_qty_decimal("-0.5"), Err(TickError::NegativeQty));
+    assert_eq!(
+        btc.check_qty_decimal("0.0005"),
+        Err(TickError::OffLotStep {
+            qty: 0.0005,
+            step_size: 0.001,
+        })
+    );
+    assert_eq!(
+        btc.check_qty_decimal("0.000000001"),
+        Err(TickError::UnrepresentableQty)
+    );
+    assert_eq!(btc.check_qty_decimal("abc"), Err(TickError::MalformedQty));
+}
+
+#[test]
+fn stage3_toxicflow_4_level_pair_ticks_exact() {
+    let btc = TickFilter::btc_usdt();
+    // Exact tick for the known-answer price, with a valid quantity.
+    // The price has sub-cent precision, so it is off-tick under the
+    // 0.01 BTC filter and needs the finest filter here.
+    assert_eq!(
+        parse_level_pair_ticks("87654321.98765432", "1.5", Some(&TickFilter::finest())),
+        Ok((8_765_432_198_765_432, 1.5))
+    );
+    assert_eq!(
+        parse_level_pair_ticks("87654321.98765432", "1.5", None),
+        Ok((8_765_432_198_765_432, 1.5))
+    );
+    // Under the BTC filter the same price is off-tick (it is not a
+    // multiple of 0.01), while an on-tick price converts.
+    assert!(parse_level_pair_ticks("87654321.98765432", "1.5", Some(&btc)).is_err());
+    assert_eq!(
+        parse_level_pair_ticks("87654321.98", "1.5", Some(&btc)),
+        Ok((8_765_432_198_000_000, 1.5))
+    );
+    // Unfiltered: representability at 1e-8 only, no tick rule.
+    assert_eq!(
+        parse_level_pair_ticks("100.005", "2.0", None),
+        Ok((10_000_500_000, 2.0))
+    );
+    // Off-tick under the BTC filter.
+    assert!(parse_level_pair_ticks("100.005", "1.0", Some(&btc)).is_err());
+    // Bad quantities never become zero: NaN, negative, unparsable.
+    assert!(parse_level_pair_ticks("100.0", "NaN", Some(&btc)).is_err());
+    assert!(parse_level_pair_ticks("100.0", "-1.0", Some(&btc)).is_err());
+    assert!(parse_level_pair_ticks("100.0", "abc", Some(&btc)).is_err());
+    assert!(parse_level_pair_ticks("100.0", "0.000000001", Some(&btc)).is_err());
+    // Bad prices: unparsable, non-finite, non-positive, ninth decimal.
+    assert!(parse_level_pair_ticks("abc", "1.0", Some(&btc)).is_err());
+    assert!(parse_level_pair_ticks("NaN", "1.0", Some(&btc)).is_err());
+    assert!(parse_level_pair_ticks("-100.0", "1.0", Some(&btc)).is_err());
+    assert!(parse_level_pair_ticks("10000000.000000001", "1.0", Some(&btc)).is_err());
+}
+
+/// One deterministic journal trace, expressed as decimal strings so
+/// both books are driven from exact ticks: a snapshot plus depth
+/// updates, all prices on the 0.01 BTC tick and inside the ladder
+/// band. Seed 20270121, xorshift64star.
+struct TraceEvent {
+    u_first: i64,
+    u_last: i64,
+    bids: Vec<(String, f64)>,
+    asks: Vec<(String, f64)>,
+}
+
+struct Trace {
+    snapshot_bids: Vec<(String, f64)>,
+    snapshot_asks: Vec<(String, f64)>,
+    snapshot_id: i64,
+    events: Vec<TraceEvent>,
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+/// Format a tick count (1e-8 units) that is a multiple of the 0.01
+/// tick as an exact decimal string with two places.
+fn ticks_to_decimal_string(ticks: i64) -> String {
+    assert_eq!(ticks % 1_000_000, 0, "trace prices stay on the 0.01 tick");
+    format!("{}.{:02}", ticks / 100_000_000, (ticks / 1_000_000) % 100)
+}
+
+fn build_trace() -> Trace {
+    let mut state: u64 = 20_270_121;
+    let center: i64 = 6_789_012_000_000; // 67890.12 in 1e-8 ticks
+    let tick: i64 = 1_000_000; // 0.01 in 1e-8 ticks
+    let mut snapshot_bids = Vec::new();
+    let mut snapshot_asks = Vec::new();
+    for i in 1..=50 {
+        let bid_ticks = center - (i as i64) * tick;
+        let ask_ticks = center + (i as i64) * tick;
+        let qty = 0.001 * ((xorshift(&mut state) % 5000) as f64 + 1.0);
+        snapshot_bids.push((ticks_to_decimal_string(bid_ticks), qty));
+        let qty = 0.001 * ((xorshift(&mut state) % 5000) as f64 + 1.0);
+        snapshot_asks.push((ticks_to_decimal_string(ask_ticks), qty));
+    }
+    let mut events = Vec::new();
+    let mut mid_ticks = center;
+    for i in 0..50_000 {
+        // Random walk the mid by -2..=2 ticks, clamped to +/-$50.
+        let step = (xorshift(&mut state) % 5) as i64 - 2;
+        mid_ticks += step * tick;
+        let lo = center - 5_000 * tick;
+        let hi = center + 5_000 * tick;
+        mid_ticks = mid_ticks.clamp(lo, hi);
+        let n_levels = 1 + (xorshift(&mut state) % 4) as usize;
+        let mut bids = Vec::new();
+        let mut asks = Vec::new();
+        for _ in 0..n_levels {
+            let side_bid = xorshift(&mut state).is_multiple_of(2);
+            let offset = (xorshift(&mut state) % 40) as i64 + 1;
+            let remove = xorshift(&mut state).is_multiple_of(8);
+            let qty = if remove {
+                0.0
+            } else {
+                0.001 * ((xorshift(&mut state) % 5000) as f64 + 1.0)
+            };
+            if side_bid {
+                let p = mid_ticks - offset * tick;
+                bids.push((ticks_to_decimal_string(p), qty));
+            } else {
+                let p = mid_ticks + offset * tick;
+                asks.push((ticks_to_decimal_string(p), qty));
+            }
+        }
+        events.push(TraceEvent {
+            u_first: 101 + i,
+            u_last: 101 + i,
+            bids,
+            asks,
+        });
+    }
+    Trace {
+        snapshot_bids,
+        snapshot_asks,
+        snapshot_id: 100,
+        events,
+    }
+}
+
+/// One touch: best bid and best ask as exact (ticks, qty) pairs.
+type Touch = (Option<(i64, f64)>, Option<(i64, f64)>);
+
+/// One book level as exact (ticks, qty).
+type TickLevel = (i64, f64);
+
+/// One pre-converted depth event: (first id, last id, bid levels, ask levels).
+type TickEvent = (i64, i64, Vec<TickLevel>, Vec<TickLevel>);
+
+/// What driving one book over the trace returns: the touch after
+/// each event plus the final bid and ask levels.
+type BookDrive = (Vec<Touch>, Vec<TickLevel>, Vec<TickLevel>);
+
+/// FNV-1a digest over the touch sequence: bid ticks, bid qty bits,
+/// ask ticks, ask qty bits after each applied event. Identical
+/// digests mean identical touch sequences.
+fn touch_digest(touches: &[Touch]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (bid, ask) in touches {
+        for side in [bid, ask] {
+            match side {
+                Some((ticks, qty)) => {
+                    for b in ticks.to_le_bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100_0000_01b3);
+                    }
+                    for b in qty.to_bits().to_le_bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100_0000_01b3);
+                    }
+                }
+                None => {
+                    h ^= 0xff;
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+    }
+    h
+}
+
+/// Drive one book over the trace through the exact tick entry
+/// points, returning the touch after each event plus final levels.
+fn drive_btree(trace: &Trace, filter: TickFilter) -> BookDrive {
+    let mut book = OrderBook::new().with_tick_filter(filter);
+    let to_ticks = |levels: &[(String, f64)]| -> Vec<(i64, f64)> {
+        levels
+            .iter()
+            .map(|(p, q)| (filter.to_ticks_decimal(p).unwrap(), *q))
+            .collect()
+    };
+    book.from_snapshot_ticks(
+        &to_ticks(&trace.snapshot_bids),
+        &to_ticks(&trace.snapshot_asks),
+        trace.snapshot_id,
+    );
+    let mut touches = Vec::with_capacity(trace.events.len());
+    for ev in &trace.events {
+        let r = book.apply_diff_ticks(
+            ev.u_first,
+            ev.u_last,
+            &to_ticks(&ev.bids),
+            &to_ticks(&ev.asks),
+        );
+        assert_eq!(r, toxicflow::orderbook::SyncResult::Applied);
+        touches.push((book.best_bid_ticks(), book.best_ask_ticks()));
+    }
+    (touches, book.bid_levels_ticks(), book.ask_levels_ticks())
+}
+
+fn drive_ladder(trace: &Trace, filter: TickFilter) -> (BookDrive, u64) {
+    let center: i64 = 6_789_012_000_000;
+    let mut ladder = PriceLadder::new(filter, center, 20_000);
+    let to_ticks = |levels: &[(String, f64)]| -> Vec<(i64, f64)> {
+        levels
+            .iter()
+            .map(|(p, q)| (filter.to_ticks_decimal(p).unwrap(), *q))
+            .collect()
+    };
+    ladder.from_snapshot_ticks(
+        &to_ticks(&trace.snapshot_bids),
+        &to_ticks(&trace.snapshot_asks),
+        trace.snapshot_id,
+    );
+    let mut touches = Vec::with_capacity(trace.events.len());
+    for ev in &trace.events {
+        let r = ladder.apply_diff_ticks(
+            ev.u_first,
+            ev.u_last,
+            &to_ticks(&ev.bids),
+            &to_ticks(&ev.asks),
+        );
+        assert_eq!(r, toxicflow::orderbook::SyncResult::Applied);
+        touches.push((ladder.best_bid_ticks(), ladder.best_ask_ticks()));
+    }
+    (
+        (
+            touches,
+            ladder.bid_levels_ticks(),
+            ladder.ask_levels_ticks(),
+        ),
+        ladder.overflow_rejected(),
+    )
+}
+
+#[test]
+fn stage3_toxicflow_4_ladder_matches_btree_over_journal_trace() {
+    let trace = build_trace();
+    assert_eq!(trace.events.len(), 50_000);
+    let filter = TickFilter::btc_usdt();
+    let (btree_touches, btree_bids, btree_asks) = drive_btree(&trace, filter);
+    let ((ladder_touches, ladder_bids, ladder_asks), overflow) = drive_ladder(&trace, filter);
+    assert_eq!(overflow, 0, "trace must stay inside the ladder band");
+    assert_eq!(
+        touch_digest(&btree_touches),
+        touch_digest(&ladder_touches),
+        "touch sequences must agree over the whole trace"
+    );
+    assert_eq!(btree_touches, ladder_touches);
+    assert_eq!(btree_bids, ladder_bids, "final bid levels must agree");
+    assert_eq!(btree_asks, ladder_asks, "final ask levels must agree");
+}
+
+#[test]
+fn stage3_toxicflow_4_book_tick_path_rejects_invalid_levels_never_stored() {
+    let filter = TickFilter::btc_usdt();
+    let mut book = OrderBook::new().with_tick_filter(filter);
+    // A snapshot through the exact path: one good level, one
+    // off-tick, one with a negative quantity. Only the good level
+    // lands; the rejects are counted and visible.
+    let good = filter.to_ticks_decimal("100.00").unwrap();
+    let off_tick = decimal_to_ticks("100.005").unwrap();
+    book.from_snapshot_ticks(&[(good, 5.0), (off_tick, 3.0), (good, -2.0)], &[], 1);
+    assert_eq!(book.bid_levels_ticks(), vec![(good, 5.0)]);
+    assert_eq!(book.invalid_rejected(), 2);
+    assert!(matches!(
+        book.last_rejection(),
+        Some(TickError::NegativeQty)
+    ));
+    // A diff with a NaN quantity never stores the level.
+    let r = book.apply_diff_ticks(2, 2, &[(good, f64::NAN)], &[]);
+    assert_eq!(r, toxicflow::orderbook::SyncResult::Applied);
+    assert_eq!(book.bid_levels_ticks(), vec![(good, 5.0)]);
+    assert_eq!(book.invalid_rejected(), 3);
+    // A ladder level outside its band is counted as overflow and
+    // never stored.
+    let mut ladder = PriceLadder::new(filter, 10_000_000_000, 20_000);
+    ladder.from_snapshot_ticks(&[(good, 5.0)], &[], 1);
+    let far = filter.to_ticks_decimal("99999.99").unwrap();
+    let r = ladder.apply_diff_ticks(2, 2, &[(far, 1.0)], &[]);
+    assert_eq!(r, toxicflow::orderbook::SyncResult::Applied);
+    assert_eq!(ladder.overflow_rejected(), 1);
+    assert_eq!(ladder.bid_levels_ticks(), vec![(good, 5.0)]);
+}
+
+#[test]
+fn stage3_toxicflow_4_reducer_digest_unchanged() {
+    // The A1 reference tape digest, pinned by H5, must be unchanged
+    // by TF4: valid input behaves exactly as before.
+    let tape = vec![
+        JournalRecord::SessionStart {
+            symbol: "BTCUSDT".to_string(),
+        },
+        JournalRecord::Snapshot {
+            last_update_id: 100,
+            bids: vec![(100.0, 5.0), (99.9, 3.0)],
+            asks: vec![(100.1, 4.0), (100.2, 2.0)],
+        },
+        JournalRecord::Depth {
+            time_ms: 1_700_000_000_000,
+            u_first: 101,
+            u_last: 101,
+            bids: vec![(100.0, 6.0)],
+            asks: vec![],
+        },
+        JournalRecord::Depth {
+            time_ms: 1_700_000_000_100,
+            u_first: 102,
+            u_last: 102,
+            bids: vec![(100.0, 6.0)],
+            asks: vec![],
+        },
+        JournalRecord::SessionEnd { records: 4 },
+    ];
+    let out = replay(&tape);
+    assert_eq!(out.digest, "17b16df5de9c6b92");
+}
+
+fn percentile(sorted_ns: &[u64], p: f64) -> u64 {
+    assert!(!sorted_ns.is_empty());
+    let idx = ((p / 100.0) * (sorted_ns.len() as f64 - 1.0)).round() as usize;
+    sorted_ns[idx.min(sorted_ns.len() - 1)]
+}
+
+fn peak_rss_kb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn cpu_model() -> String {
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    for line in cpuinfo.lines() {
+        if let Some(rest) = line.strip_prefix("model name") {
+            return rest.trim_start_matches([':', ' ', '\t']).trim().to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+fn rustc_version() -> String {
+    std::process::Command::new("rustc")
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "unknown (rustc not on PATH in test)".to_string())
+}
+
+#[test]
+fn stage3_toxicflow_4_benchmark_both_books_report() {
+    let trace = build_trace();
+    let filter = TickFilter::btc_usdt();
+    let n_events = trace.events.len() as u64;
+    let seed = 20_270_121u64;
+
+    // Pre-convert the trace once so the timed loops measure the
+    // books, not the decimal parsing.
+    let to_ticks = |levels: &[(String, f64)]| -> Vec<(i64, f64)> {
+        levels
+            .iter()
+            .map(|(p, q)| (filter.to_ticks_decimal(p).unwrap(), *q))
+            .collect()
+    };
+    let snap_bids = to_ticks(&trace.snapshot_bids);
+    let snap_asks = to_ticks(&trace.snapshot_asks);
+    let events: Vec<TickEvent> = trace
+        .events
+        .iter()
+        .map(|ev| {
+            (
+                ev.u_first,
+                ev.u_last,
+                to_ticks(&ev.bids),
+                to_ticks(&ev.asks),
+            )
+        })
+        .collect();
+
+    let run_btree = || -> (Vec<u64>, u64, u64, u64, u64) {
+        let mut book = OrderBook::new().with_tick_filter(filter);
+        book.from_snapshot_ticks(&snap_bids, &snap_asks, trace.snapshot_id);
+        let mut lat = Vec::with_capacity(events.len());
+        reset_alloc_counters();
+        let start = Instant::now();
+        for (u_first, u_last, bids, asks) in &events {
+            let t0 = Instant::now();
+            let r = book.apply_diff_ticks(*u_first, *u_last, bids, asks);
+            lat.push(t0.elapsed().as_nanos() as u64);
+            assert_eq!(r, toxicflow::orderbook::SyncResult::Applied);
+        }
+        let total = start.elapsed();
+        let (calls, bytes) = alloc_counters();
+        (
+            lat,
+            total.as_nanos() as u64,
+            book.len() as u64,
+            calls,
+            bytes,
+        )
+    };
+    let run_ladder = || -> (Vec<u64>, u64, u64, u64, u64) {
+        let center: i64 = 6_789_012_000_000;
+        let mut ladder = PriceLadder::new(filter, center, 20_000);
+        ladder.from_snapshot_ticks(&snap_bids, &snap_asks, trace.snapshot_id);
+        let mut lat = Vec::with_capacity(events.len());
+        reset_alloc_counters();
+        let start = Instant::now();
+        for (u_first, u_last, bids, asks) in &events {
+            let t0 = Instant::now();
+            let r = ladder.apply_diff_ticks(*u_first, *u_last, bids, asks);
+            lat.push(t0.elapsed().as_nanos() as u64);
+            assert_eq!(r, toxicflow::orderbook::SyncResult::Applied);
+        }
+        let total = start.elapsed();
+        let (calls, bytes) = alloc_counters();
+        (
+            lat,
+            total.as_nanos() as u64,
+            ladder.len() as u64,
+            calls,
+            bytes,
+        )
+    };
+
+    let rss_before = peak_rss_kb();
+    let (btree_lat, btree_total_ns, btree_levels, btree_calls, btree_bytes) = run_btree();
+    let rss_after_btree = peak_rss_kb();
+    let (ladder_lat, ladder_total_ns, ladder_levels, ladder_calls, ladder_bytes) = run_ladder();
+    let rss_after_ladder = peak_rss_kb();
+
+    // Correctness first: the timed runs must agree on the book.
+    assert_eq!(btree_levels, ladder_levels);
+    let mut btree_sorted = btree_lat.clone();
+    btree_sorted.sort_unstable();
+    let mut ladder_sorted = ladder_lat.clone();
+    ladder_sorted.sort_unstable();
+    let report = |name: &str, lat: &[u64], total_ns: u64, calls: u64, bytes: u64| {
+        let eps = n_events as f64 / (total_ns as f64 / 1e9);
+        format!(
+            "{name}: {eps:.0} events/s, per-event p50={}ns p99={}ns p99.9={}ns, \
+             heap allocations during apply loop: {calls} calls / {bytes} bytes",
+            percentile(lat, 50.0),
+            percentile(lat, 99.0),
+            percentile(lat, 99.9),
+        )
+    };
+    println!("TF4 benchmark");
+    println!("  machine: {}", cpu_model());
+    println!("  compiler: {}", rustc_version());
+    println!("  trace: {n_events} depth events, seed {seed}, snapshot 50+50 levels");
+    println!(
+        "  {}",
+        report(
+            "BTreeMap",
+            &btree_sorted,
+            btree_total_ns,
+            btree_calls,
+            btree_bytes
+        )
+    );
+    println!(
+        "  {}",
+        report(
+            "PriceLadder",
+            &ladder_sorted,
+            ladder_total_ns,
+            ladder_calls,
+            ladder_bytes
+        )
+    );
+    println!(
+        "  peak RSS (test process VmHWM): before={rss_before}kB after-btree={rss_after_btree}kB after-ladder={rss_after_ladder}kB"
+    );
+    println!("  final levels: btree={btree_levels} ladder={ladder_levels}");
+    // The report is the deliverable; timings are not asserted (the
+    // machine is shared), only that both books ran the full trace.
+    assert_eq!(btree_lat.len() as u64, n_events);
+    assert_eq!(ladder_lat.len() as u64, n_events);
+}
