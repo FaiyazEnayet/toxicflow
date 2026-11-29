@@ -13,7 +13,9 @@
 //! - A diff that would cross the synced book is treated as a gap: nothing commits, the machine drops back to syncing, and the event is kept as the head of the resync buffer.
 //! - The buffer is bounded, and every gap or overflow is recorded as an explicit diagnostic instead of failing silently.
 
-use crate::orderbook::{OrderBook, SyncResult};
+use crate::orderbook::{
+    decimal_qty_to_scaled, decimal_to_ticks, OrderBook, SyncResult, TickFilter,
+};
 
 /// Maximum depth events held while a snapshot merge is outstanding.
 /// At the 100 ms stream cadence this covers several minutes of
@@ -57,6 +59,58 @@ pub fn parse_level_pair(price: &str, qty: &str) -> Result<(f64, f64), String> {
         return Err(format!("quantity {qty:?} is not finite and non-negative"));
     }
     Ok((p, q))
+}
+
+/// Parse one price/quantity string pair exactly: the price string
+/// converts to ticks with integer arithmetic only (see
+/// `orderbook::decimal_to_ticks`), so a price exact in decimal lands
+/// on its true tick instead of one tick off through `f64`; with a
+/// filter the price must also be an exact multiple of the tick size.
+/// The quantity string is validated exactly (at most eight
+/// fractional digits, non-negative, and under a filter an exact
+/// multiple of the lot step and at least the minimum quantity).
+/// Returns (price ticks, quantity as an `f64` magnitude). Any
+/// failure is an error, never a zero.
+pub fn parse_level_pair_ticks(
+    price: &str,
+    qty: &str,
+    filter: Option<&TickFilter>,
+) -> Result<(i64, f64), String> {
+    let ticks = match filter {
+        Some(f) => f.to_ticks_decimal(price).map_err(|e| e.to_string())?,
+        None => decimal_to_ticks(price).map_err(|e| e.to_string())?,
+    };
+    let scaled = decimal_qty_to_scaled(qty).map_err(|e| e.to_string())?;
+    if scaled < 0 {
+        return Err(format!("quantity {qty:?} is not finite and non-negative"));
+    }
+    if let Some(f) = filter {
+        f.check_qty_decimal(qty).map_err(|e| e.to_string())?;
+    }
+    Ok((ticks, scaled as f64 / 1e8))
+}
+
+/// Parse the `b`/`a` level arrays of a depth message exactly, as
+/// (price ticks, quantity) pairs. Every entry must be a [price,
+/// quantity] pair of strings; anything else is an error, not a zero.
+pub fn parse_levels_json_ticks(
+    v: &serde_json::Value,
+    filter: Option<&TickFilter>,
+) -> Result<Vec<(i64, f64)>, String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "levels are not an array".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for x in arr {
+        let p = x[0]
+            .as_str()
+            .ok_or_else(|| "level price is not a string".to_string())?;
+        let q = x[1]
+            .as_str()
+            .ok_or_else(|| "level quantity is not a string".to_string())?;
+        out.push(parse_level_pair_ticks(p, q, filter)?);
+    }
+    Ok(out)
 }
 
 /// Parse the `b`/`a` level arrays of a depth message. Every entry must

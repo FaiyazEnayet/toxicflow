@@ -303,21 +303,59 @@ impl Session {
         }
     }
 
-    fn on_trade(&mut self, data: &serde_json::Value) {
-        let t = Trade {
+    /// Parse one aggTrade message strictly. The price and quantity
+    /// arrive as decimal strings and must parse to finite numbers
+    /// with a positive price and a positive quantity; anything else
+    /// is an error, never a zero. (The previous implementation
+    /// substituted 0.0 for an unparsable price or quantity, so a
+    /// malformed trade was recorded as a zero-price trade.)
+    fn parse_trade(data: &serde_json::Value) -> Result<Trade, String> {
+        let price_s = data["p"]
+            .as_str()
+            .ok_or_else(|| "trade price is not a string".to_string())?;
+        let qty_s = data["q"]
+            .as_str()
+            .ok_or_else(|| "trade quantity is not a string".to_string())?;
+        let price: f64 = price_s
+            .parse()
+            .map_err(|_| format!("invalid trade price {price_s:?}"))?;
+        let qty: f64 = qty_s
+            .parse()
+            .map_err(|_| format!("invalid trade quantity {qty_s:?}"))?;
+        if !price.is_finite() || price <= 0.0 {
+            return Err(format!(
+                "trade price {price_s:?} is not finite and positive"
+            ));
+        }
+        if !qty.is_finite() || qty <= 0.0 {
+            return Err(format!(
+                "trade quantity {qty_s:?} is not finite and positive"
+            ));
+        }
+        Ok(Trade {
             time_ms: data["T"].as_i64().unwrap_or(0),
-            price: data["p"].as_str().unwrap_or("0").parse().unwrap_or(0.0),
-            qty: data["q"].as_str().unwrap_or("0").parse().unwrap_or(0.0),
+            price,
+            qty,
             is_buyer_maker: data["m"].as_bool().unwrap_or(false),
-        };
-        if t.qty > 0.0 {
-            self.journal.append(JournalRecord::Trade {
-                time_ms: t.time_ms,
-                price: t.price,
-                qty: t.qty,
-                is_buyer_maker: t.is_buyer_maker,
-            });
-            self.trades.push(t);
+        })
+    }
+
+    fn on_trade(&mut self, data: &serde_json::Value) {
+        match Self::parse_trade(data) {
+            Ok(t) => {
+                self.journal.append(JournalRecord::Trade {
+                    time_ms: t.time_ms,
+                    price: t.price,
+                    qty: t.qty,
+                    is_buyer_maker: t.is_buyer_maker,
+                });
+                self.trades.push(t);
+            }
+            Err(e) => {
+                // Fail closed: an invalid trade is dropped with a
+                // diagnostic, never recorded as a zero-price trade.
+                eprintln!("record: dropping invalid aggTrade: {e}");
+            }
         }
     }
 }
@@ -635,6 +673,49 @@ mod tests {
         assert!(parse_levels(&bad).is_err());
         let not_pairs = serde_json::json!([["100.0"]]);
         assert!(parse_levels(&not_pairs).is_err());
+    }
+
+    #[test]
+    fn stage3_toxicflow_4_trade_parsing_never_substitutes_zero() {
+        // A valid trade parses exactly.
+        let good =
+            serde_json::json!({"T": 1_700_000_000_000i64, "p": "100.5", "q": "0.25", "m": true});
+        let t = Session::parse_trade(&good).expect("valid trade");
+        assert_eq!(t.price, 100.5);
+        assert_eq!(t.qty, 0.25);
+        assert!(t.is_buyer_maker);
+        // Unparsable, non-finite, non-positive prices and quantities
+        // are errors, never a zero-price or zero-quantity trade.
+        for (p, q) in [
+            ("abc", "0.5"),
+            ("NaN", "0.5"),
+            ("inf", "0.5"),
+            ("-100.0", "0.5"),
+            ("0", "0.5"),
+            ("100.0", "abc"),
+            ("100.0", "NaN"),
+            ("100.0", "-0.5"),
+            ("100.0", "0"),
+        ] {
+            let data = serde_json::json!({"T": 1_700_000_000_000i64, "p": p, "q": q, "m": false});
+            assert!(
+                Session::parse_trade(&data).is_err(),
+                "trade p={p} q={q} must be rejected"
+            );
+        }
+        // Missing or non-string fields are errors too.
+        let missing_p = serde_json::json!({"T": 1_700_000_000_000i64, "q": "0.5"});
+        assert!(Session::parse_trade(&missing_p).is_err());
+        let numeric_p = serde_json::json!({"T": 1_700_000_000_000i64, "p": 100.0, "q": "0.5"});
+        assert!(Session::parse_trade(&numeric_p).is_err());
+        // And a rejected trade is dropped by on_trade, not stored.
+        let mut s = Session::new();
+        s.on_trade(
+            &serde_json::json!({"T": 1_700_000_000_000i64, "p": "abc", "q": "0.5", "m": false}),
+        );
+        assert!(s.trades.is_empty());
+        s.on_trade(&good);
+        assert_eq!(s.trades.len(), 1);
     }
 
     #[test]
