@@ -55,7 +55,7 @@
     },
     "gaps_n_bars": 74,
     "gaps_n_dataset_rows": 67,
-    "kyle_lambda_mean": 3.9324976046600537,
+    "kyle_lambda_mean": 3.932497604660057,
     "last_mid": 76046.845,
     "last_quote": {
       "ask_px": 76046.85,
@@ -87,7 +87,7 @@
     "tolerance": 1e-9,
     "volume_btc": 47.03383000000034,
     "vpin_max": 0.9580514706116856,
-    "vpin_mean": 0.721788459085419
+    "vpin_mean": 0.7217884590854191
   },
   "experiment_id": "tf7-fixture",
   "fetch": {
@@ -126,9 +126,9 @@
         "sha256": "eec1c720e292ee08efb8b56ab7c387f430db5ce2f6cbbf2cf78670edbcbb0e8b"
       },
       {
-        "bytes": 2427,
+        "bytes": 2417,
         "name": "kyle.csv",
-        "sha256": "9f5e50b41670abfe0f098b675ad81d66c07783e5c090075bc1f43c5d0d8ac960"
+        "sha256": "317b1a8245222a6a1792ef910665cbcd6c26d73525b8df6563263860611f1c51"
       },
       {
         "bytes": 5087,
@@ -148,7 +148,7 @@
       {
         "bytes": 3839,
         "name": "summary.json",
-        "sha256": "b26ff4be8d980696201c344dd50466c7687d6b3bffd35ea8d325ac26236649f2"
+        "sha256": "42c5ac780b3c552428085f09c2cb59042bc14d07791928e122b70e7c1b6e897b"
       }
     ],
     "note": "The prediction ledger under experiments/<run>/ is excluded from the output hashes: it carries a wall-clock creation timestamp, so its bytes differ across runs while its numbers do not."
@@ -198,7 +198,7 @@
   },
   "software": {
     "cargo_lock_sha256": "9a8eb1d3c96932294d1898b5a6d9512f735c256e03b9401c22570d7c3a2e38a5",
-    "git_sha": "0130fde24d9183cdb2317697dbee4f6d94173bcb",
+    "git_sha": "6ad58e019050b429bab7fad65b4fec6c398ad2bf",
     "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
   },
   "status": "reproducible",

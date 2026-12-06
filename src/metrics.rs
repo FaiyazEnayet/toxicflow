@@ -75,18 +75,37 @@ pub struct Bucket {
 /// Split signed trade flow into buckets of exactly `bucket_vol` base units.
 /// A trade straddling a boundary is split proportionally. A trailing
 /// partially-filled bucket is dropped.
+///
+/// The input is sorted only when it is not already in time order:
+/// recorded trades arrive verified ordered (parquet reads reject
+/// non-monotonic timestamps), so the common path skips the sort
+/// entirely. Unordered input is still sorted exactly as before, so
+/// the output is identical either way.
 pub fn volume_buckets_sized(trades: &[Trade], bucket_vol: f64) -> Vec<Bucket> {
     if trades.is_empty() || bucket_vol <= 0.0 {
         return Vec::new();
     }
-    let mut sorted: Vec<&Trade> = trades.iter().collect();
-    sorted.sort_by_key(|t| t.time_ms);
-    let v = bucket_vol;
+    if trades.windows(2).all(|w| w[0].time_ms <= w[1].time_ms) {
+        buckets_from_ordered(trades.iter(), bucket_vol)
+    } else {
+        let mut sorted: Vec<&Trade> = trades.iter().collect();
+        sorted.sort_by_key(|t| t.time_ms);
+        buckets_from_ordered(sorted.into_iter(), bucket_vol)
+    }
+}
 
+/// Bucket an already time-ordered trade stream. The caller guarantees
+/// nondecreasing `time_ms`; the split rule is the one
+/// `volume_buckets_sized` has always used.
+fn buckets_from_ordered<'a>(
+    trades: impl Iterator<Item = &'a Trade>,
+    bucket_vol: f64,
+) -> Vec<Bucket> {
+    let v = bucket_vol;
     let mut out = Vec::new();
     let (mut buy, mut sell, mut filled) = (0.0, 0.0, 0.0);
     let mut end_time = 0i64;
-    for t in sorted {
+    for t in trades {
         let (mut rb, mut rs) = if t.is_buyer_maker {
             (0.0, t.qty)
         } else {
@@ -133,18 +152,25 @@ pub fn volume_buckets(trades: &[Trade], n_buckets: usize) -> Vec<Bucket> {
 
 /// VPIN: rolling mean of bucket imbalance over `window` buckets.
 /// Returns (bucket end time, vpin).
+///
+/// One rolling sum instead of a fresh scan of the window per bucket:
+/// the mean covers exactly the same buckets as before (the trailing
+/// `window` completed buckets, fewer while the window is filling),
+/// with only the summation order changed, so values agree to
+/// floating-point rounding.
 pub fn vpin(buckets: &[Bucket], window: usize) -> Vec<(i64, f64)> {
     let w = window.max(1);
-    buckets
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            let start = i.saturating_sub(w - 1);
-            let n = (i - start + 1) as f64;
-            let sum: f64 = buckets[start..=i].iter().map(|x| x.imbalance).sum();
-            (b.time_ms, sum / n)
-        })
-        .collect()
+    let mut out = Vec::with_capacity(buckets.len());
+    let mut sum = 0.0;
+    for (i, b) in buckets.iter().enumerate() {
+        sum += b.imbalance;
+        if i >= w {
+            sum -= buckets[i - w].imbalance;
+        }
+        let n = (i + 1).min(w) as f64;
+        out.push((b.time_ms, sum / n));
+    }
+    out
 }
 
 /// Persistent frozen-volume online VPIN estimator for the live dashboard.
@@ -199,11 +225,24 @@ impl LiveVpin {
     /// are split proportionally, exactly as `volume_buckets_sized`
     /// splits them; the trailing partial bucket is kept for the next
     /// call instead of being dropped.
+    ///
+    /// The slice is sorted only when it is not already in time order,
+    /// as in `volume_buckets_sized`: callers feed in time order, so
+    /// the common path skips the sort.
     pub fn feed(&mut self, trades: &[Trade]) {
+        if trades.windows(2).all(|w| w[0].time_ms <= w[1].time_ms) {
+            self.feed_ordered(trades.iter());
+            return;
+        }
         let mut sorted: Vec<&Trade> = trades.iter().collect();
         sorted.sort_by_key(|t| t.time_ms);
+        self.feed_ordered(sorted.into_iter());
+    }
+
+    /// Feed an already time-ordered trade stream.
+    fn feed_ordered<'a>(&mut self, trades: impl Iterator<Item = &'a Trade>) {
         let v = self.bucket_vol;
-        for t in sorted {
+        for t in trades {
             let (mut rb, mut rs) = if t.is_buyer_maker {
                 (0.0, t.qty)
             } else {
@@ -334,7 +373,21 @@ pub fn bar_status(quotes: &[Quote], bar_ms: i64) -> Vec<BarStatus> {
 /// most recent `gap_before` bar at or before `i` (the boundary bar
 /// itself is excluded, since its `dmid` spans the gap), clipped to the
 /// trailing `window` bars.
+///
+/// The fit is computed from rolling sufficient statistics (counts and
+/// raw sums of x, y, x^2, xy, y^2) instead of rescanning the window
+/// and allocating two vectors per bar: adding the new bar and dropping
+/// the bar that slides out of the window is O(1), and a new segment
+/// rebuilds its sums once from the segment start. The centered sums
+/// are recovered as Sxx = sum(x^2) - sum(x)^2/n and likewise, so the
+/// values agree with the direct per-window computation to
+/// floating-point rounding (1e-9 on lambda and R^2, verified against
+/// an independent direct implementation on the same replay).
 pub fn kyle_lambda(bars: &[FlowBar], window: usize) -> Vec<Option<(f64, f64)>> {
+    if window == 0 {
+        // A zero window holds no regression points for any bar.
+        return vec![None; bars.len()];
+    }
     // seg_start[i] = index of the first regression point of bar i's
     // segment: one past the latest boundary bar, or 0.
     let mut seg_start = vec![0usize; bars.len()];
@@ -345,36 +398,109 @@ pub fn kyle_lambda(bars: &[FlowBar], window: usize) -> Vec<Option<(f64, f64)>> {
         }
         seg_start[i] = cur;
     }
-    bars.iter()
-        .enumerate()
-        .map(|(i, _)| {
-            let start = (i + 1).saturating_sub(window).max(seg_start[i]);
-            let xs: Vec<f64> = bars[start..=i].iter().map(|b| b.signed_vol).collect();
-            let ys: Vec<f64> = bars[start..=i].iter().map(|b| b.dmid).collect();
-            let n = xs.len();
-            if n < 10 {
-                return None;
+    let mut out = Vec::with_capacity(bars.len());
+    // Rolling sums over the current window [win_start, i].
+    let mut n = 0usize;
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    let mut syy = 0.0;
+    let mut win_start = 0usize;
+    let mut seg = 0usize;
+    for i in 0..bars.len() {
+        let start = (i + 1).saturating_sub(window).max(seg_start[i]);
+        if i == 0 || seg_start[i] != seg {
+            // New segment (or first bar): rebuild from the segment
+            // start; the window never carries sums across a gap.
+            seg = seg_start[i];
+            n = 0;
+            sx = 0.0;
+            sy = 0.0;
+            sxx = 0.0;
+            sxy = 0.0;
+            syy = 0.0;
+            win_start = start;
+            for b in &bars[start..i + 1] {
+                add_bar(&mut n, &mut sx, &mut sy, &mut sxx, &mut sxy, &mut syy, b);
             }
-            let mx = xs.iter().sum::<f64>() / n as f64;
-            let my = ys.iter().sum::<f64>() / n as f64;
-            let mut sxx = 0.0;
-            let mut sxy = 0.0;
-            let mut syy = 0.0;
-            for k in 0..n {
-                let dx = xs[k] - mx;
-                let dy = ys[k] - my;
-                sxx += dx * dx;
-                sxy += dx * dy;
-                syy += dy * dy;
+        } else {
+            // Slide by one bar: drop the bar leaving the window, if
+            // any, and add the new bar.
+            if start > win_start {
+                drop_bar(
+                    &mut n,
+                    &mut sx,
+                    &mut sy,
+                    &mut sxx,
+                    &mut sxy,
+                    &mut syy,
+                    &bars[win_start],
+                );
+                win_start = start;
             }
-            if sxx <= 0.0 || syy <= 0.0 {
-                return None;
-            }
-            let lambda = sxy / sxx;
-            let r2 = (sxy * sxy) / (sxx * syy);
-            Some((lambda, r2))
-        })
-        .collect()
+            add_bar(
+                &mut n, &mut sx, &mut sy, &mut sxx, &mut sxy, &mut syy, &bars[i],
+            );
+        }
+        out.push(ols_from_sums(n, sx, sy, sxx, sxy, syy));
+    }
+    out
+}
+
+/// Add one bar to the rolling OLS sums.
+fn add_bar(
+    n: &mut usize,
+    sx: &mut f64,
+    sy: &mut f64,
+    sxx: &mut f64,
+    sxy: &mut f64,
+    syy: &mut f64,
+    b: &FlowBar,
+) {
+    *n += 1;
+    *sx += b.signed_vol;
+    *sy += b.dmid;
+    *sxx += b.signed_vol * b.signed_vol;
+    *sxy += b.signed_vol * b.dmid;
+    *syy += b.dmid * b.dmid;
+}
+
+/// Remove one bar from the rolling OLS sums.
+fn drop_bar(
+    n: &mut usize,
+    sx: &mut f64,
+    sy: &mut f64,
+    sxx: &mut f64,
+    sxy: &mut f64,
+    syy: &mut f64,
+    b: &FlowBar,
+) {
+    *n -= 1;
+    *sx -= b.signed_vol;
+    *sy -= b.dmid;
+    *sxx -= b.signed_vol * b.signed_vol;
+    *sxy -= b.signed_vol * b.dmid;
+    *syy -= b.dmid * b.dmid;
+}
+
+/// OLS slope and R^2 from rolling sums, with the same acceptance
+/// rules as the direct per-window computation: `None` below 10
+/// points or when either variance is zero.
+fn ols_from_sums(n: usize, sx: f64, sy: f64, sxx: f64, sxy: f64, syy: f64) -> Option<(f64, f64)> {
+    if n < 10 {
+        return None;
+    }
+    let nf = n as f64;
+    let cxx = sxx - sx * sx / nf;
+    let cxy = sxy - sx * sy / nf;
+    let cyy = syy - sy * sy / nf;
+    if cxx <= 0.0 || cyy <= 0.0 {
+        return None;
+    }
+    let lambda = cxy / cxx;
+    let r2 = (cxy * cxy) / (cxx * cyy);
+    Some((lambda, r2))
 }
 
 /// Per-event OFI contribution, Cont-Kukanov-Stoikov (2014).
