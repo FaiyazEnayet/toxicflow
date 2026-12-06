@@ -245,34 +245,16 @@ pub fn kyle_lambda_robust(bars: &[FlowBar], window: usize) -> Vec<LambdaWindow> 
         }
         seg_start[i] = cur;
     }
-    // Raw fits first: the tail rule needs the whole series.
+    // Raw fits first: the tail rule needs the whole series. The fits
+    // come from the shared rolling implementation in metrics, so the
+    // robust variant can never drift from the plain one; only the
+    // per-bar point count is computed here.
+    let plain = crate::metrics::kyle_lambda(bars, window);
     let mut raw: Vec<(Option<f64>, Option<f64>, usize)> = Vec::with_capacity(bars.len());
-    for (i, _) in bars.iter().enumerate() {
+    for (i, fit) in plain.iter().enumerate() {
         let start = (i + 1).saturating_sub(window).max(seg_start[i]);
-        let xs: Vec<f64> = bars[start..=i].iter().map(|b| b.signed_vol).collect();
-        let ys: Vec<f64> = bars[start..=i].iter().map(|b| b.dmid).collect();
-        let n = xs.len();
-        if n < 10 {
-            raw.push((None, None, n));
-            continue;
-        }
-        let mx = xs.iter().sum::<f64>() / n as f64;
-        let my = ys.iter().sum::<f64>() / n as f64;
-        let mut sxx = 0.0;
-        let mut sxy = 0.0;
-        let mut syy = 0.0;
-        for k in 0..n {
-            let dx = xs[k] - mx;
-            let dy = ys[k] - my;
-            sxx += dx * dx;
-            sxy += dx * dy;
-            syy += dy * dy;
-        }
-        if sxx <= 0.0 || syy <= 0.0 {
-            raw.push((None, None, n));
-        } else {
-            raw.push((Some(sxy / sxx), Some((sxy * sxy) / (sxx * syy)), n));
-        }
+        let n_valid = i + 1 - start;
+        raw.push((fit.map(|(l, _)| l), fit.map(|(_, r)| r), n_valid));
     }
     let lambdas: Vec<f64> = raw.iter().filter_map(|(l, _, _)| *l).collect();
     let med = median(&lambdas);
