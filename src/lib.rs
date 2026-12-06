@@ -7,6 +7,7 @@ pub mod evidence;
 pub mod fault_injection;
 pub mod hazard;
 pub mod metrics;
+pub mod model_ladder;
 pub mod net;
 pub mod orderbook;
 pub mod predict;

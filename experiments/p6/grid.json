@@ -1,0 +1,181 @@
+{
+ "ablations": {
+  "fm-k2": "FM with rank 2.",
+  "fm-k8": "FM with rank 8.",
+  "linear-v3": "Linear rung on the 5 v3 columns only: what the ten v4 columns add to the calibrated linear model.",
+  "sequence-w3": "Sequence rung with a 3-bar window."
+ },
+ "bar_ms": 10000,
+ "calibration": "Platt scaling. The base model fits on the first 80% of each fold's training rows; the Platt map fits on the last 20% of the same fold's training rows only, never on test rows. The majority rung is not calibrated: it scores the training positive rate.",
+ "calibration_fraction": 0.2,
+ "configs": [
+  {
+   "cols": [],
+   "hidden": 0,
+   "id": "majority",
+   "kind": "rung",
+   "rung": "majority",
+   "window": 0
+  },
+  {
+   "cols": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14
+   ],
+   "hidden": 0,
+   "id": "linear-calibrated",
+   "kind": "rung",
+   "rung": "linear-calibrated",
+   "window": 0
+  },
+  {
+   "cols": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14
+   ],
+   "hidden": 4,
+   "id": "fm",
+   "kind": "rung",
+   "rung": "fm",
+   "window": 0
+  },
+  {
+   "cols": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "hidden": 4,
+   "id": "sequence",
+   "kind": "rung",
+   "rung": "sequence",
+   "window": 5
+  },
+  {
+   "cols": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "hidden": 0,
+   "id": "linear-v3",
+   "kind": "ablation",
+   "rung": "linear-calibrated",
+   "window": 0
+  },
+  {
+   "cols": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14
+   ],
+   "hidden": 2,
+   "id": "fm-k2",
+   "kind": "ablation",
+   "rung": "fm",
+   "window": 0
+  },
+  {
+   "cols": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14
+   ],
+   "hidden": 8,
+   "id": "fm-k8",
+   "kind": "ablation",
+   "rung": "fm",
+   "window": 0
+  },
+  {
+   "cols": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "hidden": 4,
+   "id": "sequence-w3",
+   "kind": "ablation",
+   "rung": "sequence",
+   "window": 3
+  }
+ ],
+ "cost": "Every rung reports its fitted parameter count and its fit plus predict wall time per fold. Parameter count is the complexity proxy; wall time is recorded alongside the metrics, never inside them.",
+ "experiment_id": "p6-model-ladder",
+ "fm_iters": 600,
+ "fm_l2": 20.0,
+ "fm_l2_note": "FM L2 is set high on purpose: with Adam the per-parameter step is normalized, so a unit L2 penalty is normalized away and the interaction term grows until the fitted logits are far more extreme than the truth. At 20 the fitted interaction lands near 1.0 on the probe fixture (true 2.0) and the walk-forward Brier improves from 0.25 to about 0.21; at 100 the interaction is killed outright.",
+ "fm_lr": 0.05,
+ "fm_rank": 4,
+ "horizon_bars": 3,
+ "n_splits": 4,
+ "note": "Preregistered before any ladder run. No test outcome is used for parameter selection: the rung hyperparameters and the selection rule are frozen here, and the selected rung is whatever the rule returns. Higher complexity is discarded when it is not better.",
+ "platt_prior_lambda": 4.0,
+ "platt_prior_note": "Platt maps minimize mean log loss plus (platt_prior_lambda / n) * ((a-1)^2 + b^2) over the n calibration rows, pulling toward the identity map. On a small calibration set the unregularized map chases the set's own positive-rate noise; the prior keeps it near identity unless the data strongly disagree.",
+ "preregistered": "2026-12-06",
+ "rungs": {
+  "fm": "Compact nonlinear: a factorization machine, linear term plus low-rank pairwise interactions (rank 4) over the 15 v4 columns, full-batch Adam from a fixed seed, plus Platt calibration.",
+  "linear-calibrated": "L2 logistic regression on all 15 v4 columns plus Platt calibration. The strong feature-matched logistic every higher rung must beat.",
+  "majority": "Training-only prior: every test row scores its fold's training positive rate. One parameter.",
+  "sequence": "Compact sequence model: Elman RNN, hidden size 4, over a window of the last 5 bars' v3 features, sigmoid read-out from the final hidden state, full-batch Adam through time from a fixed seed, plus Platt calibration. A row is scored only when its window is a run of consecutive bars."
+ },
+ "schema_version": "toxicflow.p6-grid/v1",
+ "selection_rule": "The simplest rung whose paired Brier difference against the best rung is within one bootstrap standard error of zero, where the difference is paired row by row on the held-out rows both rungs scored and the standard error comes from its moving-block bootstrap interval (block 30 bars, 2000 resamples). Pairing matters: the rungs are scored on the same rows, so the paired difference cancels the label noise shared by both rungs. A more complex rung is selected only when it beats the simpler rungs by more than that margin.",
+ "uncertainty": "Every rung reports a moving-block bootstrap 95% interval for its Brier score (block 30 bars, 2000 resamples, fixed seed) and paired Brier differences against the linear rung on the rows both rungs scored."
+}
