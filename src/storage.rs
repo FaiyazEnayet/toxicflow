@@ -125,8 +125,40 @@ fn quotes_schema() -> Schema {
 }
 
 pub fn write_trades(path: &str, trades: &[Trade]) -> Result<(), Box<dyn Error>> {
+    write_trades_chunked(path, trades, PARQUET_CHUNK_ROWS)
+}
+
+/// Rows per record batch when streaming a session file to Parquet.
+/// The writer holds one chunk in memory, never the whole session.
+pub const PARQUET_CHUNK_ROWS: usize = 8192;
+
+/// Stream trades to Parquet in bounded chunks of `chunk_rows` rows.
+/// The file is written to a `.tmp` sibling, synced, and renamed into
+/// place, so a reader never sees a partial file and a failed write
+/// leaves any previous file untouched. Reading the result back gives
+/// exactly the input rows, in order.
+pub fn write_trades_chunked(
+    path: &str,
+    trades: &[Trade],
+    chunk_rows: usize,
+) -> Result<(), Box<dyn Error>> {
+    let chunk_rows = chunk_rows.max(1);
     let schema = Arc::new(trades_schema());
-    let batch = RecordBatch::try_new(
+    let tmp_path = format!("{path}.tmp");
+    let file = File::create(&tmp_path)?;
+    let mut w = ArrowWriter::try_new(file, schema.clone(), None)?;
+    for chunk in trades.chunks(chunk_rows) {
+        w.write(&trades_batch(&schema, chunk)?)?;
+    }
+    w.close()?;
+    File::open(&tmp_path)?.sync_all()?;
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+/// One record batch for a chunk of trades.
+fn trades_batch(schema: &Arc<Schema>, trades: &[Trade]) -> Result<RecordBatch, Box<dyn Error>> {
+    Ok(RecordBatch::try_new(
         schema.clone(),
         vec![
             Arc::new(Int64Array::from_iter_values(
@@ -140,17 +172,38 @@ pub fn write_trades(path: &str, trades: &[Trade]) -> Result<(), Box<dyn Error>> 
                 trades.iter().map(|t| Some(t.is_buyer_maker)),
             )),
         ],
-    )?;
-    let file = File::create(path)?;
-    let mut w = ArrowWriter::try_new(file, schema, None)?;
-    w.write(&batch)?;
-    w.close()?;
-    Ok(())
+    )?)
 }
 
 pub fn write_quotes(path: &str, quotes: &[Quote]) -> Result<(), Box<dyn Error>> {
+    write_quotes_chunked(path, quotes, PARQUET_CHUNK_ROWS)
+}
+
+/// Stream quotes to Parquet in bounded chunks of `chunk_rows` rows,
+/// with the same write-to-temp, sync, rename publish step as
+/// `write_trades_chunked`.
+pub fn write_quotes_chunked(
+    path: &str,
+    quotes: &[Quote],
+    chunk_rows: usize,
+) -> Result<(), Box<dyn Error>> {
+    let chunk_rows = chunk_rows.max(1);
     let schema = Arc::new(quotes_schema());
-    let batch = RecordBatch::try_new(
+    let tmp_path = format!("{path}.tmp");
+    let file = File::create(&tmp_path)?;
+    let mut w = ArrowWriter::try_new(file, schema.clone(), None)?;
+    for chunk in quotes.chunks(chunk_rows) {
+        w.write(&quotes_batch(&schema, chunk)?)?;
+    }
+    w.close()?;
+    File::open(&tmp_path)?.sync_all()?;
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+/// One record batch for a chunk of quotes.
+fn quotes_batch(schema: &Arc<Schema>, quotes: &[Quote]) -> Result<RecordBatch, Box<dyn Error>> {
+    Ok(RecordBatch::try_new(
         schema.clone(),
         vec![
             Arc::new(Int64Array::from_iter_values(
@@ -169,12 +222,7 @@ pub fn write_quotes(path: &str, quotes: &[Quote]) -> Result<(), Box<dyn Error>> 
                 quotes.iter().map(|q| q.ask_sz),
             )),
         ],
-    )?;
-    let file = File::create(path)?;
-    let mut w = ArrowWriter::try_new(file, schema, None)?;
-    w.write(&batch)?;
-    w.close()?;
-    Ok(())
+    )?)
 }
 
 fn col_i64(batch: &RecordBatch, name: &str, row_offset: usize) -> Result<Vec<i64>, StorageError> {
