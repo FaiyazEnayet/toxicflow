@@ -11,6 +11,7 @@ pub mod model_ladder;
 pub mod net;
 pub mod orderbook;
 pub mod predict;
+pub mod quality;
 pub mod recorder;
 pub mod replay;
 pub mod robustness;
