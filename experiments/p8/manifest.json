@@ -1,0 +1,7 @@
+toxicflow P8 part 1 quality pilot manifest v1
+config threshold=0.50 weights freshness=0.20 quote_age=0.15 sequence=0.20 skew=0.10 reconnects=0.15 spread=0.10 depth=0.10 resync_half_life_ms=60000 quote_age_half_life_ms=5000 skew_scale_ms=1000 reconnect_window=20 spread_cap_ticks=5.00 depth_scale=10.00 tick_size=0.10 activity_window_ms=60000
+fixtures traces=20 seeds=20261212..20261231 events_per_trace=40
+pilot observations=800 valid=785 invalid=15 predicted=785 abstained_invalid=15 abstained_score=0
+strata [0.00-0.25: total=0 accepted=0] [0.25-0.50: total=0 accepted=0] [0.50-0.75: total=10 accepted=0] [0.75-0.90: total=234 accepted=229] [0.90-1.00: total=556 accepted=556]
+controls activity_only_digest=f0a279d89f74cec2b83dfc3ff6cb917238257587720b78007ee3c01e1c7206e7 random_digest=a6b46e7dc41494bb9afa67e0133f97bd250c65942bafae47740a2724d070013b
+null: no predictive-performance claim is supported by this fixture pilot; the score and threshold are preregistered, not fitted to returns, and the traces are synthetic fault fixtures, not real sessions; whether abstention improves reliability at matched coverage is part 2 on independent sessions
