@@ -8,7 +8,7 @@ use toxicflow::metrics::{
     kyle_lambda, ofi_bars, ofi_events, volume_buckets, vpin, FlowBar, LiveVpin, Quote, Trade,
 };
 use toxicflow::robustness::{kyle_lambda_robust, lambda_tail_summary};
-use toxicflow::{evidence, predict, recorder, replay, speed, storage, strategy};
+use toxicflow::{evidence, online, predict, recorder, replay, speed, storage, strategy};
 
 #[derive(Parser)]
 #[command(name = "toxicflow", about = "Order-flow toxicity on free crypto data")]
@@ -98,6 +98,28 @@ enum Cmd {
         #[arg(long)]
         export: String,
     },
+    /// Shadow-only online drift and calibration monitor (A4): load a
+    /// saved fold model read-only, replay a journal fixture, compare
+    /// live-prefix scoring against the deterministic offline replay,
+    /// mature delayed labels, and print the quality state. Reads
+    /// only; places no orders and writes no files.
+    Monitor {
+        /// Fixture journal to replay.
+        #[arg(long)]
+        journal: String,
+        /// Saved fold_models.json from the N4 ledger writer.
+        #[arg(long)]
+        fold_models: String,
+        /// Fold index to load from the file.
+        #[arg(long, default_value_t = 0)]
+        fold: usize,
+        /// Bar width in milliseconds.
+        #[arg(long, default_value_t = 10_000)]
+        bar_ms: i64,
+        /// Brier margin above the offline baseline that counts as drift.
+        #[arg(long, default_value_t = 0.05)]
+        drift_margin: f64,
+    },
     /// Terminal dashboard: rolling VPIN and book imbalance, live.
     Live {
         #[arg(long, default_value = "BTCUSDT")]
@@ -150,6 +172,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } => export_session(&dir, &out, buckets, window, bucket_btc)?,
         Cmd::JournalToSession { journal, out } => journal_to_session(&journal, &out)?,
         Cmd::Replay { journal } => replay_journal(&journal)?,
+        Cmd::Monitor {
+            journal,
+            fold_models,
+            fold,
+            bar_ms,
+            drift_margin,
+        } => monitor(&journal, &fold_models, fold, bar_ms, drift_margin)?,
         Cmd::Evidence {
             journal,
             session,
@@ -455,6 +484,70 @@ fn verify_evidence(manifest: &str, session: &str, export: &str) -> Result<(), Bo
         )
         .into())
     }
+}
+
+/// Shadow-only monitor report (A4): load the journal and one saved
+/// fold model, run the monitor, and print the quality state. Reads
+/// only; places no orders and writes no files.
+fn monitor(
+    journal: &str,
+    fold_models: &str,
+    fold: usize,
+    bar_ms: i64,
+    drift_margin: f64,
+) -> Result<(), Box<dyn Error>> {
+    let records = storage::load_journal_jsonl(std::path::Path::new(journal))?;
+    let model = online::ReadOnlyModel::from_file(std::path::Path::new(fold_models), fold)
+        .map_err(|e| format!("cannot load fold model: {e}"))?;
+    let report = online::run_monitor(&records, &model, bar_ms, drift_margin);
+    let sha12 = report
+        .dataset_sha256
+        .get(..12)
+        .unwrap_or(&report.dataset_sha256);
+    println!(
+        "monitor: model {} fold {} (dataset sha {})",
+        report.model_schema, report.fold, sha12
+    );
+    println!(
+        "source: {} records, {} dataset rows, {} matured labels, {} pending",
+        records.len(),
+        report.n_rows,
+        report.n_matured,
+        report.n_pending
+    );
+    println!(
+        "live vs replay: max |diff| {:.3e} over {} prefixes (tolerance {:.0e})",
+        report.max_live_replay_diff,
+        report.n_prefixes_compared,
+        online::LIVE_REPLAY_TOL
+    );
+    match report.brier {
+        Some(b) => println!(
+            "calibration: matured brier {b:.4} vs offline {:.4} (margin {drift_margin})",
+            report.expected_brier
+        ),
+        None => println!("calibration: no matured labels yet"),
+    }
+    match &report.state {
+        online::QualityState::Healthy { brier, n_matured } => println!(
+            "quality: healthy (brier {brier:.4}, {n_matured} matured labels)"
+        ),
+        online::QualityState::DriftSuspected {
+            brier,
+            expected_brier,
+            n_matured,
+        } => println!(
+            "quality: drift suspected (brier {brier:.4} vs offline {expected_brier:.4}, {n_matured} matured labels)"
+        ),
+        online::QualityState::Unreliable { reason } => {
+            println!("quality: unreliable: {reason}")
+        }
+        online::QualityState::InsufficientData { n_matured } => println!(
+            "quality: insufficient data ({n_matured} matured labels)"
+        ),
+    }
+    println!("note: real drift rates remain unvalidated until independent sessions");
+    Ok(())
 }
 
 /// Replay a journal fixture through the typed as-of engine and print
