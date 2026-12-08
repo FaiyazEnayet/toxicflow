@@ -109,8 +109,7 @@ fn synth_journal(n_bars: usize, gap_at: Option<usize>) -> Vec<JournalRecord> {
 }
 
 fn tmp_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir()
-        .join(format!("toxicflow_a4_{tag}_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("toxicflow_a4_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -131,9 +130,7 @@ fn fnv1a_checksum(payload: &str) -> u64 {
 
 fn record_time_ms(record: &JournalRecord) -> i64 {
     match record {
-        JournalRecord::Depth { time_ms, .. } | JournalRecord::Trade { time_ms, .. } => {
-            *time_ms
-        }
+        JournalRecord::Depth { time_ms, .. } | JournalRecord::Trade { time_ms, .. } => *time_ms,
         _ => 0,
     }
 }
@@ -167,8 +164,8 @@ fn fit_and_persist(dir: &std::path::Path, records: &[JournalRecord]) -> std::pat
         matches!(outcome.validity, toxicflow::replay::Validity::Valid),
         "fixture journal must replay valid"
     );
-    let ds = build_dataset(&outcome.quotes, &outcome.trades, 10_000, 3)
-        .expect("fixture dataset builds");
+    let ds =
+        build_dataset(&outcome.quotes, &outcome.trades, 10_000, 3).expect("fixture dataset builds");
     assert!(ds.len() >= 150, "fixture too short: {} rows", ds.len());
     let detail = walk_forward_detailed(&ds, 4, 3).expect("walk-forward fits");
     let run = dir.join("run");
@@ -187,7 +184,11 @@ fn a4_monitor_on_files_is_healthy_and_matches_replay() {
     // (Compared element-wise so a mismatch names the record instead
     // of dumping both 7,502-record vectors.)
     let loaded = load_journal_jsonl(&journal_path).unwrap();
-    assert_eq!(loaded.len(), records.len(), "round-trip changed record count");
+    assert_eq!(
+        loaded.len(),
+        records.len(),
+        "round-trip changed record count"
+    );
     for (i, (got, want)) in loaded.iter().zip(records.iter()).enumerate() {
         assert_eq!(got, want, "round-trip changed record {i}");
     }

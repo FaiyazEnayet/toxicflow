@@ -313,9 +313,7 @@ impl Monitor {
             };
         }
         match self.brier() {
-            None => QualityState::InsufficientData {
-                n_matured: 0,
-            },
+            None => QualityState::InsufficientData { n_matured: 0 },
             Some(b) if b > self.model.report_brier + self.drift_margin => {
                 QualityState::DriftSuspected {
                     brier: b,
@@ -359,13 +357,8 @@ pub fn score_prefix_live_vs_replay(
     let live = model.predict_proba(&bar_features(live_row));
 
     let rep_out = replay(records);
-    let rep_ds = build_dataset(
-        &rep_out.quotes,
-        &rep_out.trades,
-        bar_ms,
-        model.horizon_bars,
-    )
-    .ok()?;
+    let rep_ds =
+        build_dataset(&rep_out.quotes, &rep_out.trades, bar_ms, model.horizon_bars).ok()?;
     let rep_row = rep_ds.last()?;
     let replay_p = model.predict_proba(&bar_features(rep_row));
     Some((live, replay_p))
@@ -458,9 +451,7 @@ pub fn run_monitor(
         .filter(|r| r.reason != InvalidReason::AwaitingSnapshot)
         .count();
     let (source_valid, source_reason) = match &outcome.validity {
-        Validity::Valid
-            if unexpected_resyncs == 0 && outcome.features_while_invalid == 0 =>
-        {
+        Validity::Valid if unexpected_resyncs == 0 && outcome.features_while_invalid == 0 => {
             (true, String::new())
         }
         Validity::Valid => (
@@ -503,8 +494,7 @@ pub fn run_monitor(
     let mut max_diff = 0.0f64;
     let mut n_compared = 0usize;
     for end in &ends {
-        if let Some((live, replay_p)) =
-            score_prefix_live_vs_replay(&records[..*end], model, bar_ms)
+        if let Some((live, replay_p)) = score_prefix_live_vs_replay(&records[..*end], model, bar_ms)
         {
             max_diff = max_diff.max((live - replay_p).abs());
             n_compared += 1;
@@ -735,9 +725,8 @@ mod tests {
         let mut max_diff = 0.0f64;
         let mut compared = 0usize;
         for end in &ends {
-            let (live, replay_p) =
-                score_prefix_live_vs_replay(&records[..*end], &model, 10_000)
-                    .expect("prefix yields rows");
+            let (live, replay_p) = score_prefix_live_vs_replay(&records[..*end], &model, 10_000)
+                .expect("prefix yields rows");
             max_diff = max_diff.max((live - replay_p).abs());
             compared += 1;
         }
@@ -819,7 +808,10 @@ mod tests {
             report.brier
         );
         let brier = report.brier.unwrap();
-        assert!(brier > 0.9, "matured Brier should be near 0.986, got {brier}");
+        assert!(
+            brier > 0.9,
+            "matured Brier should be near 0.986, got {brier}"
+        );
     }
 
     #[test]
