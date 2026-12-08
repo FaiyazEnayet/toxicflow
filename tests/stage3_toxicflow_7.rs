@@ -10,6 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
+use toxicflow::event_time::{
+    build_event_time_rows, p7_manifest, run_pilot, P7_BAR_MS, P7_BLOCK_ROWS,
+    P7_BOOTSTRAP_RESAMPLES, P7_BOOTSTRAP_SEED, P7_CLOCK_HORIZONS_BARS, P7_MID_EVENT_HORIZONS,
+    P7_PILOT_BARS, P7_PILOT_QUOTES_PER_BAR, P7_PILOT_SEED, P7_PILOT_TRADES_PER_BAR,
+    P7_PILOT_TRADE_QTY_BTC, P7_QUOTE_EVENT_HORIZONS, P7_TRAIN_FRACTION, P7_VOLUME_HORIZONS_BTC,
+};
+use toxicflow::metrics::{Quote, Trade};
 use toxicflow::storage::{journal_digest, load_journal_jsonl, reconstruct_session};
 
 /// The experiment manifest, embedded at compile time so the tests work
@@ -476,4 +483,170 @@ fn stage3_toxicflow_7_clean_checkout_regenerates_report() {
         expected["speed_response_bps_60s"].as_f64().unwrap()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// P7 (part 1 of 2): event-time and volume-time signal survival.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stage3_toxicflow_7_p7_grid_matches_library() {
+    let text = std::fs::read_to_string(repo_path("experiments/p7/grid.json"))
+        .expect("experiments/p7/grid.json must exist");
+    let g: Value = serde_json::from_str(&text).expect("grid.json must parse as JSON");
+    assert_eq!(
+        g["experiment_id"].as_str(),
+        Some("p7-event-time-signal-survival")
+    );
+    assert_eq!(g["schema_version"].as_str(), Some("toxicflow.p7-grid/v1"));
+    assert_eq!(g["bar_ms"].as_i64(), Some(P7_BAR_MS));
+    let ints = |v: &Value| -> Vec<usize> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as usize)
+            .collect()
+    };
+    assert_eq!(ints(&g["clock_horizons_bars"]), P7_CLOCK_HORIZONS_BARS);
+    assert_eq!(ints(&g["mid_event_horizons"]), P7_MID_EVENT_HORIZONS);
+    assert_eq!(ints(&g["quote_event_horizons"]), P7_QUOTE_EVENT_HORIZONS);
+    let vols: Vec<f64> = g["volume_horizons_btc"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .collect();
+    assert_eq!(vols, P7_VOLUME_HORIZONS_BTC);
+    assert!(close(
+        g["train_fraction"].as_f64().unwrap(),
+        P7_TRAIN_FRACTION
+    ));
+    assert_eq!(g["block_rows"].as_u64(), Some(P7_BLOCK_ROWS as u64));
+    assert_eq!(
+        g["bootstrap_resamples"].as_u64(),
+        Some(P7_BOOTSTRAP_RESAMPLES as u64)
+    );
+    assert_eq!(
+        g["bootstrap_seed"].as_str(),
+        Some(format!("0x{P7_BOOTSTRAP_SEED:016X}").as_str())
+    );
+    assert_eq!(g["pilot_bars"].as_u64(), Some(P7_PILOT_BARS as u64));
+    assert_eq!(
+        g["pilot_quotes_per_bar"].as_u64(),
+        Some(P7_PILOT_QUOTES_PER_BAR as u64)
+    );
+    assert_eq!(
+        g["pilot_trades_per_bar"].as_u64(),
+        Some(P7_PILOT_TRADES_PER_BAR as u64)
+    );
+    assert!(close(
+        g["pilot_trade_qty_btc"].as_f64().unwrap(),
+        P7_PILOT_TRADE_QTY_BTC
+    ));
+    assert_eq!(g["pilot_seed"].as_u64(), Some(P7_PILOT_SEED));
+}
+
+#[test]
+fn stage3_toxicflow_7_p7_manifest_file_matches_library() {
+    let text = std::fs::read_to_string(repo_path("experiments/p7/manifest.txt"))
+        .expect("experiments/p7/manifest.txt must exist");
+    assert_eq!(text, p7_manifest(), "manifest file must match the library");
+}
+
+#[test]
+fn stage3_toxicflow_7_p7_labels_read_only_their_own_horizon() {
+    // One quote every 2 s, mid stepping up 1.00 per 10 s bar.
+    fn quotes(upto_ms: i64) -> Vec<Quote> {
+        let mut out = Vec::new();
+        let mut t = 0i64;
+        while t < upto_ms {
+            let mid = 100.0 + (t / 10_000) as f64;
+            out.push(Quote {
+                time_ms: t,
+                bid_px: mid - 0.01,
+                bid_sz: 1.0,
+                ask_px: mid + 0.01,
+                ask_sz: 1.0,
+            });
+            t += 2_000;
+        }
+        out
+    }
+    let trades: Vec<Trade> = Vec::new();
+    let full = build_event_time_rows(&quotes(40_000), &trades, P7_BAR_MS).expect("rows must build");
+    assert_eq!(full.len(), 4);
+    // Decision times are the bar closes, strictly increasing.
+    for w in full.windows(2) {
+        assert!(
+            w[0].decision_ms < w[1].decision_ms,
+            "decision times must be strictly increasing"
+        );
+    }
+    // Row 0 closes at 10 s with mid 100.00: bar 1 closes at 101,
+    // bar 3 at 103.
+    assert_eq!(full[0].clock[0].value, Some(1));
+    assert_eq!(full[0].clock[1].value, Some(1));
+    // Truncate the series after bar 1: the 1-bar clock label of row 0
+    // must be identical, and the 3-bar label must become censored
+    // instead of silently reading past the end of the data.
+    let short =
+        build_event_time_rows(&quotes(20_000), &trades, P7_BAR_MS).expect("rows must build");
+    assert_eq!(short[0].clock[0], full[0].clock[0]);
+    assert!(short[0].clock[1].value.is_none());
+    assert!(short[0].clock[1].censored.is_some());
+    // Change only the last quote (38 s, bar 3): row 0's 1-bar label
+    // must not move, because its horizon ends at 20 s, while the
+    // 3-bar label legitimately follows the changed bar.
+    let mut late = quotes(40_000);
+    let last = late.len() - 1;
+    late[last].bid_px = 90.0 - 0.01;
+    late[last].ask_px = 90.0 + 0.01;
+    let changed = build_event_time_rows(&late, &trades, P7_BAR_MS).expect("rows must build");
+    assert_eq!(changed[0].clock[0], full[0].clock[0]);
+    assert_eq!(changed[0].clock[0].value, Some(1));
+    assert_eq!(changed[0].clock[1].value, Some(0));
+    // A later change never moves an earlier decision.
+    assert_eq!(changed[1].decision_mid, full[1].decision_mid);
+    assert_eq!(changed[1].decision_ofi, full[1].decision_ofi);
+}
+
+#[test]
+fn stage3_toxicflow_7_p7_full_grid_retained() {
+    let report = run_pilot();
+    assert_eq!(
+        report.families.len(),
+        4,
+        "all four horizon families must be reported"
+    );
+    let manifest = p7_manifest();
+    for name in ["clock", "mid_event", "quote_event", "volume"] {
+        assert!(
+            manifest.contains(name),
+            "manifest must report the {name} family"
+        );
+    }
+    // Every family reports its full preregistered horizon grid.
+    assert_eq!(
+        report.families[0].curve.horizons.len(),
+        P7_CLOCK_HORIZONS_BARS.len()
+    );
+    assert_eq!(
+        report.families[1].curve.horizons.len(),
+        P7_MID_EVENT_HORIZONS.len()
+    );
+    assert_eq!(
+        report.families[2].curve.horizons.len(),
+        P7_QUOTE_EVENT_HORIZONS.len()
+    );
+    assert_eq!(
+        report.families[3].curve.horizons.len(),
+        P7_VOLUME_HORIZONS_BTC.len()
+    );
+    // The pilot splits rows chronologically at the preregistered
+    // train fraction.
+    assert_eq!(report.n_rows, report.n_train + report.n_heldout);
+    // 241 rows, not 240: each bar's last quote lands exactly on the
+    // next bar's start (bar_start + 5 * 2000 ms), so the final bar's
+    // last quote opens one extra observed bar.
+    assert_eq!(report.n_rows, P7_PILOT_BARS + 1);
 }
