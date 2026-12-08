@@ -1,0 +1,49 @@
+{
+ "absent": [
+  "Real-session performance: blocked. Part 1 runs on a deterministic synthetic fixture with an injected decaying signal only; whether the event-time framing beats clock time on real sessions is the part 2 study on independent sessions.",
+  "Depth beyond the touch: unavailable in archived data; only touch-accessible fields are used.",
+  "Overflow handling: part 2 scope; a volume horizon that never fills is censored here, not resolved."
+ ],
+ "bar_ms": 10000,
+ "block_rows": 30,
+ "bootstrap_resamples": 1000,
+ "bootstrap_seed": "0x5EED07A100001208",
+ "censoring_rule": "A label is censored, never imputed, when its horizon is not fully observed: a clock label when the horizon bar is missing or any bar in the window is unobserved (carried-forward bars are never promoted to fresh observations), a mid-event or quote-event label when fewer than N events occur before the end of the data, a volume label when the cumulative volume never reaches the horizon. Censored labels are excluded from accuracy and chance and counted in the censored column of every curve.",
+ "clock_horizons_bars": [
+  1,
+  3,
+  6,
+  30
+ ],
+ "decision_rule": "Each decision row is fixed by information available at its bar close: the decision OFI and decision mid are the values of the bar that closes at the decision time, and every label reads only from observations at or after that close. Clock labels compare the mid at the horizon bar close against the decision mid; mid-event labels compare the mid at the Nth mid-change event at or after the close; quote-event labels compare the mid at the Nth quote at or after the close; volume labels compare the mid at the first quote at or after the cumulative unsigned volume reaches the horizon, using per-bar unsigned volume prefix sums. The fixed scoring rule is the sign of the decision OFI against the per-horizon majority chance on held-out rows.",
+ "experiment_id": "p7-event-time-signal-survival",
+ "mid_event_horizons": [
+  1,
+  3,
+  6,
+  10,
+  20
+ ],
+ "note": "Preregistered before any grid run. Part 1 of 2: implementation and deterministic fixtures only; no real-data performance claim is supported by this part. The full horizon grid is reported for every family regardless of results; no test outcome is used for parameter selection and no optimum is cherry-picked. Part 2 is the independent-session study.",
+ "pilot_bars": 240,
+ "pilot_quotes_per_bar": 5,
+ "pilot_seed": 20261208,
+ "pilot_trade_qty_btc": 0.5,
+ "pilot_trades_per_bar": 2,
+ "preregistered": "2026-12-08",
+ "quote_event_horizons": [
+  10,
+  25,
+  50,
+  100
+ ],
+ "schema_version": "toxicflow.p7-grid/v1",
+ "selection_rule": "No test outcome is used for parameter selection. The full preregistered grid is retained for every family. Signal half-life is the first horizon after the peak at which the held-out excess over chance falls to half the peak excess, linearly interpolated between grid points; it is undefined when the signal never exceeds chance or never falls to half inside the grid, and it is never extrapolated beyond the grid. Confidence intervals are moving-block bootstrap intervals (30-row blocks, 1000 resamples, fixed seed) over held-out rows.",
+ "train_fraction": 0.6666666666666666,
+ "volume_horizons_btc": [
+  1.0,
+  5.0,
+  15.0,
+  50.0
+ ]
+}
