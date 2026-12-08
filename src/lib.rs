@@ -9,6 +9,7 @@ pub mod hazard;
 pub mod metrics;
 pub mod model_ladder;
 pub mod net;
+pub mod oracle;
 pub mod orderbook;
 pub mod predict;
 pub mod quality;
