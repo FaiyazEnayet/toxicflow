@@ -1001,3 +1001,403 @@ fn stage3_toxicflow_4_benchmark_both_books_report() {
     assert_eq!(btree_lat.len() as u64, n_events);
     assert_eq!(ladder_lat.len() as u64, n_events);
 }
+
+// Stage 3 toxicflow P4: adverse-selection markout laboratory.
+//
+// Phase A reports observable post-trade markouts conditional on the
+// real aggressive trade side, from the last known prior quote to the
+// later actual mid quote. Phase B bounds a hypothetical passive
+// quote conservatively (no fill / possible fill / impossible fill /
+// uncertain queue) and never converts queue uncertainty into a
+// deterministic fill. The tests below pin hand-computed markouts
+// with their timestamps, the four fill outcomes, the worst-case
+// verdict, and the three-filter comparison at equal quoting
+// opportunity. Nothing here is a fill model to trade on.
+
+use toxicflow::strategy::{
+    compare_quoting_filters, execution_bounds, fill_bound, markout_lab, post_trade_markout,
+    AggressorSide, FillOutcome, MmConfig,
+};
+
+fn close_eps(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() < eps
+}
+
+fn p4_quote(t: i64, bid: f64, ask: f64, bid_sz: f64, ask_sz: f64) -> Quote {
+    Quote {
+        time_ms: t,
+        bid_px: bid,
+        bid_sz,
+        ask_px: ask,
+        ask_sz,
+    }
+}
+
+fn p4_trade(t: i64, is_buyer_maker: bool, qty: f64) -> Trade {
+    Trade {
+        time_ms: t,
+        price: 100.0,
+        qty,
+        is_buyer_maker,
+    }
+}
+
+/// Hand-computed markout fixture, horizon 30 s. Quotes: mid 100 at
+/// t=0, mid 110 at t=30 s, mid 105 at t=60 s and t=90 s; spread 2
+/// throughout. Buy at t=1 s: prior mid 100, later mid 105, markout
+/// +5 (+500 bps). Sell at t=2 s: prior mid 100, later mid 105,
+/// markout -5 (-500 bps). Buy at t=31 s: prior mid 110 (the t=30 s
+/// quote), later mid 105, markout -5 (-454.545... bps).
+fn p4_markout_fixture() -> (Vec<Quote>, Vec<Trade>) {
+    let quotes = vec![
+        p4_quote(0, 99.0, 101.0, 5.0, 4.0),
+        p4_quote(30_000, 109.0, 111.0, 5.0, 4.0),
+        p4_quote(60_000, 104.0, 106.0, 5.0, 4.0),
+        p4_quote(90_000, 104.0, 106.0, 5.0, 4.0),
+    ];
+    let trades = vec![
+        p4_trade(1_000, false, 0.1),
+        p4_trade(2_000, true, 0.1),
+        p4_trade(31_000, false, 0.1),
+    ];
+    (quotes, trades)
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_hand_computed_buy_sell_markouts() {
+    let (quotes, trades) = p4_markout_fixture();
+    let rep = post_trade_markout(&quotes, &trades, 30_000).expect("markout failed");
+    assert_eq!(rep.horizon_ms, 30_000);
+    assert_eq!(rep.n_trades, 3);
+    assert_eq!(rep.n_no_prior, 0);
+    assert_eq!(rep.n_covered, 3);
+    assert!(close_eps(rep.coverage, 1.0, 1e-12));
+    assert_eq!(rep.rows.len(), 3);
+    // Timestamp proof, row by row: prior quote is the last quote
+    // known at the trade time, later quote is the first at or after
+    // trade time plus the horizon.
+    let (r0, r1, r2) = (&rep.rows[0], &rep.rows[1], &rep.rows[2]);
+    assert_eq!(r0.trade_time_ms, 1_000);
+    assert_eq!(r0.side, AggressorSide::Buy);
+    assert_eq!(r0.prior_quote_time_ms, 0);
+    assert_eq!(r0.later_quote_time_ms, 60_000);
+    assert!(close(r0.prior_mid, 100.0));
+    assert!(close(r0.later_mid, 105.0));
+    assert!(close(r0.markout, 5.0));
+    assert!(close(r0.markout_bps, 500.0));
+    assert_eq!(r1.trade_time_ms, 2_000);
+    assert_eq!(r1.side, AggressorSide::Sell);
+    assert_eq!(r1.prior_quote_time_ms, 0);
+    assert_eq!(r1.later_quote_time_ms, 60_000);
+    assert!(close(r1.markout, -5.0));
+    assert!(close(r1.markout_bps, -500.0));
+    assert_eq!(r2.trade_time_ms, 31_000);
+    assert_eq!(r2.side, AggressorSide::Buy);
+    assert_eq!(r2.prior_quote_time_ms, 30_000);
+    assert_eq!(r2.later_quote_time_ms, 90_000);
+    assert!(close(r2.prior_mid, 110.0));
+    assert!(close(r2.markout, -5.0));
+    assert!(close_eps(r2.markout_bps, -5.0 / 110.0 * 1e4, 1e-9));
+    for r in &rep.rows {
+        assert!(r.prior_quote_time_ms <= r.trade_time_ms);
+        assert!(r.later_quote_time_ms >= r.trade_time_ms + r.horizon_ms);
+    }
+    // Buy side: two covered trades, mean markout 0, mean bps
+    // (500 - 454.545...)/2 = 22.727..., 95% CI on the mean markout
+    // is mean +/- 1.96 * 5.0 = [-9.8, 9.8] (sample sd sqrt(50),
+    // SE 5.0 over n=2).
+    let buy = &rep.buy;
+    assert_eq!(buy.n_candidates, 2);
+    assert_eq!(buy.n_covered, 2);
+    assert!(close_eps(buy.coverage, 1.0, 1e-12));
+    assert!(close_eps(buy.mean_markout.unwrap(), 0.0, 1e-12));
+    assert!(close_eps(buy.ci_lo.unwrap(), -9.8, 1e-9));
+    assert!(close_eps(buy.ci_hi.unwrap(), 9.8, 1e-9));
+    assert!(close_eps(
+        buy.mean_markout_bps.unwrap(),
+        (500.0 - 5.0 / 110.0 * 1e4) / 2.0,
+        1e-9
+    ));
+    assert!(close_eps(buy.mean_spread.unwrap(), 2.0, 1e-12));
+    // Sell side: one covered trade, mean -5 (-500 bps), no interval
+    // from a single observation.
+    let sell = &rep.sell;
+    assert_eq!(sell.n_candidates, 1);
+    assert_eq!(sell.n_covered, 1);
+    assert!(close_eps(sell.mean_markout.unwrap(), -5.0, 1e-12));
+    assert!(close_eps(sell.mean_markout_bps.unwrap(), -500.0, 1e-12));
+    assert!(sell.ci_lo.is_none() && sell.ci_hi.is_none());
+    assert!(close_eps(sell.mean_spread.unwrap(), 2.0, 1e-12));
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_horizon_boundary_quote_is_the_later_quote() {
+    // A quote stamped exactly at trade time plus the horizon is the
+    // later quote (first quote at or after the horizon), not the
+    // next one.
+    let quotes = vec![
+        p4_quote(0, 99.0, 101.0, 5.0, 4.0),
+        p4_quote(31_000, 101.0, 103.0, 5.0, 4.0),
+        p4_quote(60_000, 102.0, 104.0, 5.0, 4.0),
+    ];
+    let trades = vec![p4_trade(1_000, false, 0.1)];
+    let rep = post_trade_markout(&quotes, &trades, 30_000).expect("markout failed");
+    assert_eq!(rep.n_covered, 1);
+    assert_eq!(rep.rows[0].later_quote_time_ms, 31_000);
+    assert!(close(rep.rows[0].markout, 2.0));
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_no_prior_and_uncovered_are_censored_not_imputed() {
+    let quotes = vec![
+        p4_quote(10_000, 99.0, 101.0, 5.0, 4.0),
+        p4_quote(20_000, 99.0, 101.0, 5.0, 4.0),
+    ];
+    let trades = vec![
+        p4_trade(5_000, false, 0.1),  // before the first quote
+        p4_trade(15_000, false, 0.1), // no quote at/after 45 s
+        p4_trade(11_000, true, 0.1),  // no quote at/after 41 s
+    ];
+    let rep = post_trade_markout(&quotes, &trades, 30_000).expect("markout failed");
+    assert_eq!(rep.n_trades, 3);
+    assert_eq!(rep.n_no_prior, 1);
+    assert_eq!(rep.n_covered, 0);
+    assert!(close_eps(rep.coverage, 0.0, 1e-12));
+    assert!(rep.rows.is_empty());
+    assert_eq!(rep.buy.n_candidates, 1);
+    assert_eq!(rep.buy.n_no_prior, 1);
+    assert_eq!(rep.buy.n_covered, 0);
+    assert!(rep.buy.mean_markout.is_none());
+    assert_eq!(rep.sell.n_candidates, 1);
+    assert_eq!(rep.sell.n_no_prior, 0);
+    assert_eq!(rep.sell.n_covered, 0);
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_markout_rejects_empty_input_and_bad_horizon() {
+    let (quotes, trades) = p4_markout_fixture();
+    assert!(post_trade_markout(&[], &trades, 30_000).is_none());
+    assert!(post_trade_markout(&quotes, &[], 30_000).is_none());
+    assert!(post_trade_markout(&quotes, &trades, 0).is_none());
+    assert!(post_trade_markout(&quotes, &trades, -1).is_none());
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_appended_future_input_does_not_change_rows() {
+    let (quotes, trades) = p4_markout_fixture();
+    let rep1 = post_trade_markout(&quotes, &trades, 30_000).expect("markout failed");
+    let mut quotes2 = quotes.clone();
+    quotes2.push(p4_quote(120_000, 104.0, 106.0, 5.0, 4.0));
+    quotes2.push(p4_quote(150_000, 104.0, 106.0, 5.0, 4.0));
+    let mut trades2 = trades.clone();
+    trades2.push(p4_trade(100_000, false, 0.1));
+    let rep2 = post_trade_markout(&quotes2, &trades2, 30_000).expect("markout failed");
+    assert_eq!(rep2.rows.len(), 4);
+    for (a, b) in rep1.rows.iter().zip(rep2.rows.iter()) {
+        assert_eq!(a.trade_time_ms, b.trade_time_ms);
+        assert_eq!(a.prior_quote_time_ms, b.prior_quote_time_ms);
+        assert_eq!(a.later_quote_time_ms, b.later_quote_time_ms);
+        assert!(close(a.markout, b.markout));
+    }
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_fill_bound_four_outcomes() {
+    // No opposite-side volume: no fill.
+    let b = fill_bound(5.0, 1.0, 0.0);
+    assert_eq!(b.outcome, FillOutcome::NoFill);
+    assert_eq!(b.worst_case_fill, 0.0);
+    assert_eq!(b.best_case_fill, 0.0);
+    // Volume exists but does not clear the queue ahead: impossible.
+    let b = fill_bound(5.0, 1.0, 3.0);
+    assert_eq!(b.outcome, FillOutcome::ImpossibleFill);
+    assert_eq!(b.worst_case_fill, 0.0);
+    assert_eq!(b.best_case_fill, 0.0);
+    // Volume clears the queue ahead but not the whole quote:
+    // uncertain queue, best case is the excess only.
+    let b = fill_bound(5.0, 1.0, 5.5);
+    assert_eq!(b.outcome, FillOutcome::UncertainQueue);
+    assert_eq!(b.worst_case_fill, 0.0);
+    assert!(close(b.best_case_fill, 0.5));
+    // Volume clears the queue ahead and the whole quote: a full
+    // fill is possible, never certain.
+    let b = fill_bound(5.0, 1.0, 10.0);
+    assert_eq!(b.outcome, FillOutcome::PossibleFill);
+    assert_eq!(b.worst_case_fill, 0.0);
+    assert!(close(b.best_case_fill, 1.0));
+    // Boundary: volume exactly equal to the queue ahead is
+    // impossible (nothing reaches the quote); volume exactly equal
+    // to queue plus size is a possible full fill.
+    assert_eq!(
+        fill_bound(5.0, 1.0, 5.0).outcome,
+        FillOutcome::ImpossibleFill
+    );
+    assert_eq!(fill_bound(5.0, 1.0, 6.0).outcome, FillOutcome::PossibleFill);
+}
+
+/// 600-second session, flat touch (bid 99.95 / ask 100.05, sizes
+/// 5.0 / 4.0), one sell and one buy trade a second with the given
+/// quantities. Scored seconds are 300..599 under the default
+/// calibration, so 300 scored seconds.
+fn p4_bounds_fixture(sell_qty: f64, buy_qty: f64) -> (Vec<Quote>, Vec<Trade>) {
+    let mut quotes = Vec::new();
+    let mut trades = Vec::new();
+    for i in 0..600 {
+        let t = i as i64 * 1000;
+        quotes.push(p4_quote(t, 99.95, 100.05, 5.0, 4.0));
+        trades.push(p4_trade(t + 100, true, sell_qty));
+        trades.push(p4_trade(t + 200, false, buy_qty));
+    }
+    (quotes, trades)
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_execution_bounds_possible_and_impossible() {
+    let (quotes, trades) = p4_bounds_fixture(6.0, 0.01);
+    let cfg = MmConfig::default();
+    let rep = execution_bounds(&quotes, &trades, &cfg).expect("bounds failed");
+    assert_eq!(rep.seconds_scored, 300);
+    assert_eq!(rep.seconds_classified, 300);
+    assert!(close_eps(rep.coverage, 1.0, 1e-12));
+    // Bid side: sell volume 6.0 clears the 5.0 ahead plus the 0.002
+    // quote, so every scored second is a possible fill. Ask side:
+    // buy volume 0.01 never clears the 4.0 ahead, so impossible.
+    assert_eq!(rep.n_possible, 300);
+    assert_eq!(rep.n_impossible, 300);
+    assert_eq!(rep.n_no_fill, 0);
+    assert_eq!(rep.n_uncertain, 0);
+    assert_eq!(rep.worst_case_fill, 0.0);
+    assert!(close_eps(rep.best_case_fill, 300.0 * 0.002, 1e-12));
+    // A positive best-case fill with a zero worst case is
+    // unsupported: the bounds do not establish any fill.
+    assert!(!rep.fill_claim_supported);
+    let first = &rep.per_second[0];
+    assert_eq!(first.second, 300);
+    assert_eq!(first.time_ms, 300_000);
+    assert_eq!(first.bid.outcome, FillOutcome::PossibleFill);
+    assert_eq!(first.ask.outcome, FillOutcome::ImpossibleFill);
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_execution_bounds_uncertain_and_no_fill() {
+    // Sell volume 5.001 clears the 5.0 ahead by 0.001: uncertain
+    // queue on the bid side. No buy volume at all: no fill on the
+    // ask side.
+    let (quotes, trades) = p4_bounds_fixture(5.001, 0.0);
+    let cfg = MmConfig::default();
+    let rep = execution_bounds(&quotes, &trades, &cfg).expect("bounds failed");
+    assert_eq!(rep.n_uncertain, 300);
+    assert_eq!(rep.n_no_fill, 300);
+    assert_eq!(rep.n_possible, 0);
+    assert_eq!(rep.n_impossible, 0);
+    assert!(close_eps(rep.best_case_fill, 300.0 * 0.001, 1e-9));
+    assert!(!rep.fill_claim_supported);
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_execution_bounds_zero_fill_is_supported() {
+    // Volumes too small to reach either side of the quote: no fill
+    // is possible anywhere, so the zero-fill claim is supported.
+    let (quotes, trades) = p4_bounds_fixture(0.01, 0.01);
+    let cfg = MmConfig::default();
+    let rep = execution_bounds(&quotes, &trades, &cfg).expect("bounds failed");
+    assert_eq!(rep.n_impossible, 600);
+    assert_eq!(rep.best_case_fill, 0.0);
+    assert!(rep.fill_claim_supported);
+}
+
+/// 600-second session with one-sided informed buying in the second
+/// half and per-second trade sizes that alternate, so the activity
+/// filter has something to gate on. Mirrors the `run_mm` synthetic
+/// session shape (600 s, 4 trades a second).
+fn p4_filter_fixture() -> (Vec<Quote>, Vec<Trade>) {
+    let mut quotes = Vec::new();
+    let mut trades = Vec::new();
+    let mut mid = 100.0;
+    let mut s: u64 = 7;
+    let mut rnd = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s as f64) / (u64::MAX as f64)
+    };
+    for i in 0..600 {
+        let t = i as i64 * 1000;
+        let informed = i > 300;
+        let dir = if informed { 1.0 } else { 0.0 };
+        quotes.push(p4_quote(t, mid - 0.05, mid + 0.05, 5.0, 4.0));
+        // Alternating per-second size: 0.2 on even seconds, 0.6 on
+        // odd seconds, so the median activity threshold gates the
+        // odd seconds.
+        let qty = if i % 2 == 0 { 0.05 } else { 0.15 };
+        for k in 0..4 {
+            let buy = rnd() < 0.5 + 0.45 * dir;
+            trades.push(Trade {
+                time_ms: t + k * 200,
+                price: mid,
+                qty,
+                is_buyer_maker: !buy,
+            });
+        }
+        mid += dir * 0.05 + (rnd() - 0.5) * 0.02;
+    }
+    (quotes, trades)
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_filter_comparison_at_equal_opportunity() {
+    let (quotes, trades) = p4_filter_fixture();
+    let cfg = MmConfig {
+        vpin_threshold: 0.55,
+        ..MmConfig::default()
+    };
+    let cmp = compare_quoting_filters(&quotes, &trades, &cfg, 30_000, 0.0)
+        .expect("filter comparison failed");
+    assert_eq!(cmp.seconds_scored, 300);
+    // Every filter accounts for every scored second, active plus
+    // gated, so opportunity is equal across filters.
+    for o in [cmp.always_active, cmp.activity_only, cmp.selective] {
+        assert_eq!(o.seconds_active + o.seconds_gated, cmp.seconds_scored);
+        assert_eq!(o.worst_case_fill, 0.0);
+    }
+    assert_eq!(cmp.always_active.seconds_gated, 0);
+    assert_eq!(cmp.always_active.seconds_active, 300);
+    // The toxic second half gates the selective filter, and the
+    // alternating sizes gate the activity-only filter.
+    assert!(cmp.selective.seconds_gated > 0, "selective never gated");
+    assert!(cmp.activity_only.seconds_gated > 0, "activity never gated");
+    // Gating can only remove quoting opportunity, never add fill.
+    assert!(cmp.selective.best_case_fill <= cmp.always_active.best_case_fill);
+    assert!(cmp.activity_only.best_case_fill <= cmp.always_active.best_case_fill);
+    // Markouts are reported for the always-active filter on covered
+    // trades inside active seconds.
+    assert!(cmp.always_active.n_markout_trades > 0);
+    assert!(cmp.always_active.mean_adverse_markout_bps.is_some());
+}
+
+#[test]
+fn stage3_toxicflow_4_p4_lab_end_to_end_on_hand_fixture() {
+    let (quotes, trades) = p4_markout_fixture();
+    let cfg = MmConfig {
+        size: 0.01,
+        vpin_threshold: 2.0,
+        calibration_secs: 30,
+        ..MmConfig::default()
+    };
+    let lab = markout_lab(&quotes, &trades, &cfg, 30_000, 0.0).expect("lab failed");
+    assert_eq!(lab.markout.horizon_ms, 30_000);
+    assert!(close_eps(lab.markout.buy.mean_markout.unwrap(), 0.0, 1e-12));
+    assert!(close_eps(
+        lab.markout.sell.mean_markout.unwrap(),
+        -5.0,
+        1e-12
+    ));
+    assert_eq!(lab.fill_bounds.seconds_scored, 61);
+    assert!(close_eps(lab.fill_bounds.coverage, 1.0, 1e-12));
+    assert_eq!(lab.filters.seconds_scored, 61);
+    assert_eq!(lab.filters.always_active.seconds_gated, 0);
+    assert_eq!(
+        lab.filters.always_active.seconds_active + lab.filters.always_active.seconds_gated,
+        lab.filters.seconds_scored
+    );
+}
