@@ -236,6 +236,7 @@ fn stage3_toxicflow_3_evidence_schema() {
         "ofi.csv",
         "speed.csv",
         "calibration.csv",
+        "markout.csv",
         "summary.json",
     ] {
         assert!(

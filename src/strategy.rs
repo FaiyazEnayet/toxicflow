@@ -240,6 +240,676 @@ pub fn run_mm(quotes: &[Quote], trades: &[Trade], cfg: &MmConfig) -> Option<MmRe
     })
 }
 
+// P4 (Stage 3): adverse-selection markout laboratory.
+//
+// Phase A is observable only: for each real aggressive trade, the
+// markout is the signed mid move from the last quote known at the
+// trade time to the first quote at or after the horizon. Phase B
+// bounds a hypothetical passive quote conservatively: every quoting
+// opportunity is classified as no fill, possible fill, impossible
+// fill, or uncertain queue, and the worst-case fill is zero whenever
+// the bound straddles, so queue uncertainty is never converted into
+// a deterministic fill.
+//
+// Nothing here is a fill model to trade on: synthetic fills are not
+// validation, no real-world maker strategy is observed, and no
+// exchange orders are placed. The laboratory reports what the
+// observed flow would have marked against a passive counterparty,
+// and whether that report survives worst-case fill assumptions.
+//
+// Inputs are assumed time-ordered, as the storage layer guarantees
+// for recorded sessions (parquet reads reject non-monotonic
+// timestamps); the quote lookups below are binary searches on that
+// ordering.
+
+/// Which side aggressed the trade: buyer-initiated (`!is_buyer_maker`)
+/// or seller-initiated (`is_buyer_maker`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggressorSide {
+    Buy,
+    Sell,
+}
+
+/// One observed post-trade markout. Every timestamp is carried so the
+/// alignment can be checked by hand: the prior quote is the last quote
+/// known at the trade time, and the later quote is the first quote at
+/// or after trade time plus the horizon.
+#[derive(Debug, Clone, Copy)]
+pub struct MarkoutRow {
+    pub trade_time_ms: i64,
+    pub side: AggressorSide,
+    pub prior_quote_time_ms: i64,
+    pub prior_mid: f64,
+    pub prior_spread: f64,
+    pub later_quote_time_ms: i64,
+    pub later_mid: f64,
+    pub horizon_ms: i64,
+    /// Signed price move in the aggressive trade's direction: buy
+    /// trades use later minus prior mid, sell trades use prior minus
+    /// later mid. Positive means the price kept moving the way the
+    /// aggressor traded, which is the loss a passive counterparty
+    /// marks against having taken the other side.
+    pub markout: f64,
+    /// The same move in basis points of the prior mid.
+    pub markout_bps: f64,
+}
+
+/// Per-side summary of the observed markouts. The interval is a
+/// normal-approximation 95% interval on the mean (mean +/- 1.96 * SE);
+/// it is `None` when fewer than two covered trades exist on the side.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MarkoutSideSummary {
+    /// Trades on this side that had a prior quote (the candidates).
+    pub n_candidates: usize,
+    /// Trades on this side with no prior quote; excluded, counted.
+    pub n_no_prior: usize,
+    /// Candidates with a later quote at or after the horizon.
+    pub n_covered: usize,
+    /// `n_covered / n_candidates`, 0 when there are no candidates.
+    pub coverage: f64,
+    pub mean_markout: Option<f64>,
+    pub ci_lo: Option<f64>,
+    pub ci_hi: Option<f64>,
+    pub mean_markout_bps: Option<f64>,
+    pub ci_lo_bps: Option<f64>,
+    pub ci_hi_bps: Option<f64>,
+    /// Mean spread at the prior quote over the covered rows.
+    pub mean_spread: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MarkoutReport {
+    pub horizon_ms: i64,
+    pub buy: MarkoutSideSummary,
+    pub sell: MarkoutSideSummary,
+    pub n_trades: usize,
+    pub n_no_prior: usize,
+    pub n_covered: usize,
+    /// `n_covered / (n_trades - n_no_prior)`, 0 with no candidates.
+    pub coverage: f64,
+    /// One row per covered trade, in trade order.
+    pub rows: Vec<MarkoutRow>,
+}
+
+/// Mean and normal-approximation 95% interval of a sample. Returns
+/// `None`s with no observations, and a mean with no interval for a
+/// single observation.
+fn mean_ci(xs: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>) {
+    if xs.is_empty() {
+        return (None, None, None);
+    }
+    let n = xs.len() as f64;
+    let mean = xs.iter().sum::<f64>() / n;
+    if xs.len() < 2 {
+        return (Some(mean), None, None);
+    }
+    let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    let half = 1.96 * (var / n).sqrt();
+    (Some(mean), Some(mean - half), Some(mean + half))
+}
+
+fn summarize_side(rows: &[MarkoutRow], side: AggressorSide) -> MarkoutSideSummary {
+    let side_rows: Vec<&MarkoutRow> = rows.iter().filter(|r| r.side == side).collect();
+    let (mean, lo, hi) = mean_ci(&side_rows.iter().map(|r| r.markout).collect::<Vec<_>>());
+    let (mean_bps, lo_bps, hi_bps) =
+        mean_ci(&side_rows.iter().map(|r| r.markout_bps).collect::<Vec<_>>());
+    let mean_spread = if side_rows.is_empty() {
+        None
+    } else {
+        Some(side_rows.iter().map(|r| r.prior_spread).sum::<f64>() / side_rows.len() as f64)
+    };
+    MarkoutSideSummary {
+        n_candidates: 0,
+        n_no_prior: 0,
+        n_covered: side_rows.len(),
+        coverage: 0.0,
+        mean_markout: mean,
+        ci_lo: lo,
+        ci_hi: hi,
+        mean_markout_bps: mean_bps,
+        ci_lo_bps: lo_bps,
+        ci_hi_bps: hi_bps,
+        mean_spread,
+    }
+}
+
+/// The markout of one trade, or `None` when it has no prior quote or
+/// no quote at or after the horizon. Both gaps are censoring, never
+/// imputation: the trade simply contributes no row.
+fn markout_for_trade(quotes: &[Quote], trade: &Trade, horizon_ms: i64) -> Option<MarkoutRow> {
+    let prior_idx = quotes.partition_point(|q| q.time_ms <= trade.time_ms);
+    if prior_idx == 0 {
+        return None;
+    }
+    let prior = quotes[prior_idx - 1];
+    let target = trade.time_ms.checked_add(horizon_ms)?;
+    let later_idx = quotes.partition_point(|q| q.time_ms < target);
+    if later_idx >= quotes.len() {
+        return None;
+    }
+    let later = quotes[later_idx];
+    let side = if trade.is_buyer_maker {
+        AggressorSide::Sell
+    } else {
+        AggressorSide::Buy
+    };
+    let prior_mid = prior.mid();
+    let markout = match side {
+        AggressorSide::Buy => later.mid() - prior_mid,
+        AggressorSide::Sell => prior_mid - later.mid(),
+    };
+    let markout_bps = if prior_mid != 0.0 {
+        markout / prior_mid * 1e4
+    } else {
+        0.0
+    };
+    Some(MarkoutRow {
+        trade_time_ms: trade.time_ms,
+        side,
+        prior_quote_time_ms: prior.time_ms,
+        prior_mid,
+        prior_spread: prior.spread(),
+        later_quote_time_ms: later.time_ms,
+        later_mid: later.mid(),
+        horizon_ms,
+        markout,
+        markout_bps,
+    })
+}
+
+/// Phase A: observable post-trade markout conditional on the real
+/// aggressive trade side, at a fixed horizon. Returns `None` for
+/// empty input or a non-positive horizon.
+pub fn post_trade_markout(
+    quotes: &[Quote],
+    trades: &[Trade],
+    horizon_ms: i64,
+) -> Option<MarkoutReport> {
+    if quotes.is_empty() || trades.is_empty() || horizon_ms <= 0 {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut n_no_prior = 0usize;
+    let mut buy_candidates = 0usize;
+    let mut sell_candidates = 0usize;
+    let mut buy_no_prior = 0usize;
+    let mut sell_no_prior = 0usize;
+    for t in trades {
+        let side = if t.is_buyer_maker {
+            AggressorSide::Sell
+        } else {
+            AggressorSide::Buy
+        };
+        let has_prior = quotes.partition_point(|q| q.time_ms <= t.time_ms) > 0;
+        if !has_prior {
+            n_no_prior += 1;
+            match side {
+                AggressorSide::Buy => buy_no_prior += 1,
+                AggressorSide::Sell => sell_no_prior += 1,
+            }
+            continue;
+        }
+        match side {
+            AggressorSide::Buy => buy_candidates += 1,
+            AggressorSide::Sell => sell_candidates += 1,
+        }
+        if let Some(row) = markout_for_trade(quotes, t, horizon_ms) {
+            rows.push(row);
+        }
+    }
+    let mut buy = summarize_side(&rows, AggressorSide::Buy);
+    buy.n_candidates = buy_candidates;
+    buy.n_no_prior = buy_no_prior;
+    buy.coverage = if buy_candidates > 0 {
+        buy.n_covered as f64 / buy_candidates as f64
+    } else {
+        0.0
+    };
+    let mut sell = summarize_side(&rows, AggressorSide::Sell);
+    sell.n_candidates = sell_candidates;
+    sell.n_no_prior = sell_no_prior;
+    sell.coverage = if sell_candidates > 0 {
+        sell.n_covered as f64 / sell_candidates as f64
+    } else {
+        0.0
+    };
+    let n_candidates = buy_candidates + sell_candidates;
+    let n_covered = rows.len();
+    Some(MarkoutReport {
+        horizon_ms,
+        buy,
+        sell,
+        n_trades: trades.len(),
+        n_no_prior,
+        n_covered,
+        coverage: if n_candidates > 0 {
+            n_covered as f64 / n_candidates as f64
+        } else {
+            0.0
+        },
+        rows,
+    })
+}
+
+/// Phase B: what a hypothetical passive quote could have filled,
+/// stated as a bound, never as a fill.
+///
+/// The queue ahead is the touch size at the posted quote; the
+/// aggressive volume is the opposite-side volume in the second.
+/// Queue order inside the second is unobserved (aggregated trades
+/// hide it, and the touch can move), so every outcome whose bound
+/// straddles zero reports a worst-case fill of zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillOutcome {
+    /// No opposite-side aggressive volume in the second.
+    NoFill,
+    /// Opposite-side volume exists but does not clear the size ahead
+    /// in the queue, so the quote cannot have been reached.
+    ImpossibleFill,
+    /// Volume clears the queue ahead but not the whole quote: the
+    /// fill, if any, is a partial one of unknown size.
+    UncertainQueue,
+    /// Volume clears the queue ahead and the whole quote: a full fill
+    /// is possible, but still not certain.
+    PossibleFill,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FillBound {
+    pub outcome: FillOutcome,
+    /// Worst-case fill under queue uncertainty. Always 0.0: even a
+    /// possible fill is not certain, because the touch can move and
+    /// the order of trades inside the second is unobserved.
+    pub worst_case_fill: f64,
+    /// Best-case fill: the most the quote could have filled if every
+    /// unit of aggressive volume past the queue ahead reached it.
+    pub best_case_fill: f64,
+}
+
+/// Classify one side of one quoting opportunity. Negative inputs are
+/// clamped to zero; they are not valid quantities.
+pub fn fill_bound(queue_ahead: f64, quote_size: f64, aggressive_vol: f64) -> FillBound {
+    let queue_ahead = queue_ahead.max(0.0);
+    let quote_size = quote_size.max(0.0);
+    let aggressive_vol = aggressive_vol.max(0.0);
+    if aggressive_vol <= 0.0 {
+        FillBound {
+            outcome: FillOutcome::NoFill,
+            worst_case_fill: 0.0,
+            best_case_fill: 0.0,
+        }
+    } else if aggressive_vol <= queue_ahead {
+        FillBound {
+            outcome: FillOutcome::ImpossibleFill,
+            worst_case_fill: 0.0,
+            best_case_fill: 0.0,
+        }
+    } else if aggressive_vol < queue_ahead + quote_size {
+        FillBound {
+            outcome: FillOutcome::UncertainQueue,
+            worst_case_fill: 0.0,
+            best_case_fill: aggressive_vol - queue_ahead,
+        }
+    } else {
+        FillBound {
+            outcome: FillOutcome::PossibleFill,
+            worst_case_fill: 0.0,
+            best_case_fill: quote_size,
+        }
+    }
+}
+
+/// The fill bounds on both sides of one scored second.
+#[derive(Debug, Clone, Copy)]
+pub struct SecondFillBounds {
+    pub second: usize,
+    pub time_ms: i64,
+    /// Our bid is hit by aggressive selling.
+    pub bid: FillBound,
+    /// Our ask is hit by aggressive buying.
+    pub ask: FillBound,
+}
+
+#[derive(Debug, Clone)]
+pub struct FillBoundsReport {
+    /// Scored seconds, the same scored set `run_mm` uses (seconds at
+    /// or after `calibration_secs` with a prior quote).
+    pub seconds_scored: usize,
+    pub seconds_classified: usize,
+    /// `seconds_classified / seconds_scored`, 0 with no scored seconds.
+    pub coverage: f64,
+    /// Counts are per side-second (bid and ask counted separately).
+    pub n_no_fill: usize,
+    pub n_impossible: usize,
+    pub n_uncertain: usize,
+    pub n_possible: usize,
+    /// Always 0.0 by construction; see `FillBound`.
+    pub worst_case_fill: f64,
+    pub best_case_fill: f64,
+    /// True only when the worst- and best-case fills agree (both
+    /// zero). A positive best-case fill with a zero worst case means
+    /// a fill-based PnL claim is NOT supported by the bounds.
+    pub fill_claim_supported: bool,
+    pub per_second: Vec<SecondFillBounds>,
+}
+
+/// Per-second touch and signed-volume frame, aggregated the same way
+/// `run_mm` aggregates them: the last touch in each second, missing
+/// seconds forward-filled, trade volume split by aggressor side.
+struct SecondFrame {
+    t0: i64,
+    n: usize,
+    bid: Vec<f64>,
+    bid_sz: Vec<f64>,
+    ask_sz: Vec<f64>,
+    buy_v: Vec<f64>,
+    sell_v: Vec<f64>,
+}
+
+fn second_frame(quotes: &[Quote], trades: &[Trade]) -> Option<SecondFrame> {
+    if quotes.is_empty() || trades.is_empty() {
+        return None;
+    }
+    let t0 = quotes[0].time_ms / 1000 * 1000;
+    let t1 = quotes.last().map(|q| q.time_ms).unwrap_or(t0);
+    let n = ((t1 - t0) / 1000 + 1).max(1) as usize;
+    if n < 30 {
+        return None;
+    }
+    let mut sec_bid = vec![f64::NAN; n];
+    let mut sec_bid_sz = vec![f64::NAN; n];
+    let mut sec_ask_sz = vec![f64::NAN; n];
+    let mut buy_v = vec![0.0; n];
+    let mut sell_v = vec![0.0; n];
+    for q in quotes {
+        let i = ((q.time_ms - t0) / 1000) as usize;
+        if i < n {
+            sec_bid[i] = q.bid_px;
+            sec_bid_sz[i] = q.bid_sz;
+            sec_ask_sz[i] = q.ask_sz;
+        }
+    }
+    for t in trades {
+        let i = ((t.time_ms - t0) / 1000) as usize;
+        if i < n {
+            if t.is_buyer_maker {
+                sell_v[i] += t.qty;
+            } else {
+                buy_v[i] += t.qty;
+            }
+        }
+    }
+    let mut lb = f64::NAN;
+    let mut lb_sz = f64::NAN;
+    let mut la_sz = f64::NAN;
+    for i in 0..n {
+        if sec_bid[i].is_nan() {
+            sec_bid[i] = lb;
+            sec_bid_sz[i] = lb_sz;
+            sec_ask_sz[i] = la_sz;
+        } else {
+            lb = sec_bid[i];
+            lb_sz = sec_bid_sz[i];
+            la_sz = sec_ask_sz[i];
+        }
+    }
+    Some(SecondFrame {
+        t0,
+        n,
+        bid: sec_bid,
+        bid_sz: sec_bid_sz,
+        ask_sz: sec_ask_sz,
+        buy_v,
+        sell_v,
+    })
+}
+
+/// Scored seconds of a frame: seconds at or after `calibration_secs`
+/// with a prior quote, in second order.
+fn scored_seconds(frame: &SecondFrame, calibration_secs: usize) -> Vec<usize> {
+    (0..frame.n)
+        .filter(|&i| i >= calibration_secs && i > 0 && !frame.bid[i - 1].is_nan())
+        .collect()
+}
+
+/// Phase B over a session: conservative fill bounds for every scored
+/// second, on the same scored set `run_mm` uses. Returns `None` for
+/// empty input or a session too short to score.
+pub fn execution_bounds(
+    quotes: &[Quote],
+    trades: &[Trade],
+    cfg: &MmConfig,
+) -> Option<FillBoundsReport> {
+    let frame = second_frame(quotes, trades)?;
+    let scored = scored_seconds(&frame, cfg.calibration_secs);
+    let mut per_second = Vec::with_capacity(scored.len());
+    let (mut n_no_fill, mut n_impossible, mut n_uncertain, mut n_possible) = (0, 0, 0, 0);
+    let mut best_case_fill = 0.0;
+    for &i in &scored {
+        let bid = fill_bound(frame.bid_sz[i - 1], cfg.size, frame.sell_v[i]);
+        let ask = fill_bound(frame.ask_sz[i - 1], cfg.size, frame.buy_v[i]);
+        for b in [bid, ask] {
+            match b.outcome {
+                FillOutcome::NoFill => n_no_fill += 1,
+                FillOutcome::ImpossibleFill => n_impossible += 1,
+                FillOutcome::UncertainQueue => n_uncertain += 1,
+                FillOutcome::PossibleFill => n_possible += 1,
+            }
+            best_case_fill += b.best_case_fill;
+        }
+        per_second.push(SecondFillBounds {
+            second: i,
+            time_ms: frame.t0 + i as i64 * 1000,
+            bid,
+            ask,
+        });
+    }
+    let seconds_scored = scored.len();
+    Some(FillBoundsReport {
+        seconds_scored,
+        seconds_classified: per_second.len(),
+        coverage: if seconds_scored > 0 {
+            per_second.len() as f64 / seconds_scored as f64
+        } else {
+            0.0
+        },
+        n_no_fill,
+        n_impossible,
+        n_uncertain,
+        n_possible,
+        worst_case_fill: 0.0,
+        best_case_fill,
+        fill_claim_supported: best_case_fill == 0.0,
+        per_second,
+    })
+}
+
+/// What one quoting filter did on the shared scored set.
+#[derive(Debug, Clone, Copy)]
+pub struct FilterOutcome {
+    pub name: &'static str,
+    pub seconds_active: usize,
+    pub seconds_gated: usize,
+    /// Best-case fill over active seconds; the worst case is 0.0 for
+    /// every filter (see `FillBound`), so it is not repeated per
+    /// filter.
+    pub best_case_fill: f64,
+    pub worst_case_fill: f64,
+    /// Covered aggressive trades that landed in an active second.
+    pub n_markout_trades: usize,
+    /// Mean adverse markout (bps, in the aggressor's direction) over
+    /// those trades; `None` when no covered trade landed active.
+    pub mean_adverse_markout_bps: Option<f64>,
+}
+
+/// The three filters on one shared scored set, so quoting
+/// opportunity is equal across them: selective (the VPIN gate),
+/// always-active, and activity-only (gated when the previous
+/// second's total trade volume exceeds the threshold).
+#[derive(Debug, Clone, Copy)]
+pub struct FilterComparison {
+    pub seconds_scored: usize,
+    pub always_active: FilterOutcome,
+    pub activity_only: FilterOutcome,
+    pub selective: FilterOutcome,
+}
+
+fn median(mut xs: Vec<f64>) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = xs.len() / 2;
+    if xs.len() % 2 == 1 {
+        xs[mid]
+    } else {
+        (xs[mid - 1] + xs[mid]) / 2.0
+    }
+}
+
+/// Compare the selective risk score (the VPIN gate) with an
+/// always-active filter and an activity-only filter at equal quoting
+/// opportunity: all three are scored on the same seconds. The
+/// activity threshold is the median per-second trade volume over the
+/// calibration seconds when `activity_threshold` is not positive.
+/// Returns `None` for empty input, a session too short to score, no
+/// scored seconds, or a non-positive calibration volume.
+pub fn compare_quoting_filters(
+    quotes: &[Quote],
+    trades: &[Trade],
+    cfg: &MmConfig,
+    horizon_ms: i64,
+    activity_threshold: f64,
+) -> Option<FilterComparison> {
+    if horizon_ms <= 0 {
+        return None;
+    }
+    let frame = second_frame(quotes, trades)?;
+    let scored = scored_seconds(&frame, cfg.calibration_secs);
+    if scored.is_empty() {
+        return None;
+    }
+    // Trailing VPIN sampled per second, exactly as `run_mm` samples
+    // it: a bucket completed at time t is visible only to seconds
+    // starting strictly after t.
+    let calib_end = frame.t0 + cfg.calibration_secs as i64 * 1000;
+    let calib_vol: f64 = trades
+        .iter()
+        .filter(|t| t.time_ms < calib_end)
+        .map(|t| t.qty)
+        .sum();
+    if calib_vol <= 0.0 {
+        return None;
+    }
+    let buckets = volume_buckets_sized(trades, calib_vol / cfg.vpin_buckets as f64);
+    let vp = vpin(&buckets, cfg.vpin_window);
+    let mut vpin_by_sec = BTreeMap::new();
+    for (t, v) in &vp {
+        vpin_by_sec.insert(t / 1000, *v);
+    }
+    let vpin_at = |sec: usize| -> f64 {
+        let key = frame.t0 / 1000 + sec as i64;
+        vpin_by_sec
+            .range(..key)
+            .next_back()
+            .map(|(_, v)| *v)
+            .unwrap_or(0.0)
+    };
+    let threshold = if activity_threshold > 0.0 {
+        activity_threshold
+    } else {
+        median(
+            (0..cfg.calibration_secs.min(frame.n))
+                .map(|i| frame.buy_v[i] + frame.sell_v[i])
+                .collect(),
+        )
+    };
+    // Markout (bps) per trade, indexed by trade position, so each
+    // filter's active seconds collect exactly the covered trades
+    // that landed in them.
+    let markout_bps: Vec<Option<f64>> = trades
+        .iter()
+        .map(|t| markout_for_trade(quotes, t, horizon_ms).map(|r| r.markout_bps))
+        .collect();
+    // Trade positions per second.
+    let mut trades_by_sec: Vec<Vec<usize>> = vec![Vec::new(); frame.n];
+    for (idx, t) in trades.iter().enumerate() {
+        let i = ((t.time_ms - frame.t0) / 1000) as usize;
+        if i < frame.n {
+            trades_by_sec[i].push(idx);
+        }
+    }
+    let outcome = |name: &'static str, gated: &dyn Fn(usize) -> bool| -> FilterOutcome {
+        let mut seconds_active = 0usize;
+        let mut seconds_gated = 0usize;
+        let mut best_case_fill = 0.0;
+        let mut bps: Vec<f64> = Vec::new();
+        for &i in &scored {
+            if gated(i) {
+                seconds_gated += 1;
+                continue;
+            }
+            seconds_active += 1;
+            let bid = fill_bound(frame.bid_sz[i - 1], cfg.size, frame.sell_v[i]);
+            let ask = fill_bound(frame.ask_sz[i - 1], cfg.size, frame.buy_v[i]);
+            best_case_fill += bid.best_case_fill + ask.best_case_fill;
+            for &idx in &trades_by_sec[i] {
+                if let Some(b) = markout_bps[idx] {
+                    bps.push(b);
+                }
+            }
+        }
+        let (mean_bps, _, _) = mean_ci(&bps);
+        FilterOutcome {
+            name,
+            seconds_active,
+            seconds_gated,
+            best_case_fill,
+            worst_case_fill: 0.0,
+            n_markout_trades: bps.len(),
+            mean_adverse_markout_bps: mean_bps,
+        }
+    };
+    let always_active = outcome("always-active", &|_| false);
+    let activity_only = outcome("activity-only", &|i| {
+        frame.buy_v[i - 1] + frame.sell_v[i - 1] > threshold
+    });
+    let selective = outcome("selective", &|i| vpin_at(i) > cfg.vpin_threshold);
+    Some(FilterComparison {
+        seconds_scored: scored.len(),
+        always_active,
+        activity_only,
+        selective,
+    })
+}
+
+/// The full laboratory: Phase A markouts, Phase B fill bounds, and
+/// the three-filter comparison, all on one session. Returns `None`
+/// when any phase has insufficient data.
+#[derive(Debug, Clone)]
+pub struct MarkoutLabReport {
+    pub markout: MarkoutReport,
+    pub fill_bounds: FillBoundsReport,
+    pub filters: FilterComparison,
+}
+
+pub fn markout_lab(
+    quotes: &[Quote],
+    trades: &[Trade],
+    cfg: &MmConfig,
+    horizon_ms: i64,
+    activity_threshold: f64,
+) -> Option<MarkoutLabReport> {
+    let markout = post_trade_markout(quotes, trades, horizon_ms)?;
+    let fill_bounds = execution_bounds(quotes, trades, cfg)?;
+    let filters = compare_quoting_filters(quotes, trades, cfg, horizon_ms, activity_threshold)?;
+    Some(MarkoutLabReport {
+        markout,
+        fill_bounds,
+        filters,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

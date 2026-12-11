@@ -146,9 +146,14 @@
         "sha256": "fd07d418b0ec68ee6f8f548250999cfb64c558eb4b9062ffdbfd3cd0ccc926cc"
       },
       {
-        "bytes": 3839,
+        "bytes": 238499,
+        "name": "markout.csv",
+        "sha256": "5d4e8dbb1ad586b7bc2838e55c2841a08f894b17499025ba5f5455ce32c3f575"
+      },
+      {
+        "bytes": 6068,
         "name": "summary.json",
-        "sha256": "42c5ac780b3c552428085f09c2cb59042bc14d07791928e122b70e7c1b6e897b"
+        "sha256": "d12f397ae44ea04ad51f68d513eb32e94f05b1767797495a69c0e918e9bed5b3"
       }
     ],
     "note": "The prediction ledger under experiments/<run>/ is excluded from the output hashes: it carries a wall-clock creation timestamp, so its bytes differ across runs while its numbers do not."
