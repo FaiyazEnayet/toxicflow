@@ -155,12 +155,13 @@ pub struct EvidenceBuild {
 }
 
 /// The export files an evidence manifest hashes.
-const EXPORT_FILES: [&str; 6] = [
+const EXPORT_FILES: [&str; 7] = [
     "vpin.csv",
     "kyle.csv",
     "ofi.csv",
     "speed.csv",
     "calibration.csv",
+    "markout.csv",
     "summary.json",
 ];
 

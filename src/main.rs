@@ -395,6 +395,68 @@ fn analyze(
         ),
         None => println!("  insufficient data"),
     }
+
+    // P4 adverse-selection markout laboratory: observable post-trade
+    // markouts plus conservative fill bounds. Synthetic fills are not
+    // validation, and nothing here is a maker strategy.
+    println!("\nadverse-selection markout laboratory (30s horizon, observable only):");
+    match strategy::markout_lab(&quotes, &trades, &cfg, 30_000, 0.0) {
+        Some(lab) => {
+            let m = &lab.markout;
+            for (label, s) in [("buy", &m.buy), ("sell", &m.sell)] {
+                match (s.mean_markout_bps, s.ci_lo_bps, s.ci_hi_bps) {
+                    (Some(mean), Some(lo), Some(hi)) => println!(
+                        "  markout {label}: {mean:+.2} bps, 95% CI [{lo:+.2}, {hi:+.2}] ({}/{} covered, mean spread {:.4})",
+                        s.n_covered,
+                        s.n_candidates,
+                        s.mean_spread.unwrap_or(f64::NAN),
+                    ),
+                    (Some(mean), _, _) => println!(
+                        "  markout {label}: {mean:+.2} bps, no interval (n={}) ({}/{} covered, mean spread {:.4})",
+                        s.n_covered, s.n_covered, s.n_candidates,
+                        s.mean_spread.unwrap_or(f64::NAN),
+                    ),
+                    _ => println!(
+                        "  markout {label}: no covered trades ({}/{} covered)",
+                        s.n_covered, s.n_candidates
+                    ),
+                }
+            }
+            let f = &lab.fill_bounds;
+            println!(
+                "  fill bounds over {} scored seconds (coverage {:.0}%): no-fill {}, impossible {}, uncertain-queue {}, possible {}; worst-case fill {:.3}, best-case fill {:.3} -> {}",
+                f.seconds_scored,
+                100.0 * f.coverage,
+                f.n_no_fill,
+                f.n_impossible,
+                f.n_uncertain,
+                f.n_possible,
+                f.worst_case_fill,
+                f.best_case_fill,
+                if f.fill_claim_supported {
+                    "fill-based PnL claim supported (no fill possible)"
+                } else {
+                    "fill-based PnL claim unsupported under worst-case fills"
+                },
+            );
+            let cmp = &lab.filters;
+            println!(
+                "  filters at equal opportunity ({} scored seconds):",
+                cmp.seconds_scored
+            );
+            for o in [cmp.always_active, cmp.activity_only, cmp.selective] {
+                let markout = o
+                    .mean_adverse_markout_bps
+                    .map(|v| format!("{v:+.2} bps (n={})", o.n_markout_trades))
+                    .unwrap_or_else(|| "no covered trades".to_string());
+                println!(
+                    "    {}: {}/{}s active, best-case fill {:.3}, mean adverse markout {markout}",
+                    o.name, o.seconds_active, cmp.seconds_scored, o.best_case_fill,
+                );
+            }
+        }
+        None => println!("  insufficient data"),
+    }
     Ok(())
 }
 
@@ -793,6 +855,38 @@ fn export_session(
     let cfg = strategy::MmConfig::default();
     let mm = strategy::run_mm(&quotes, &trades, &cfg);
 
+    // P4 markout laboratory: per-trade rows with full timestamp
+    // alignment go to markout.csv; the summary block joins
+    // summary.json below.
+    let lab = strategy::markout_lab(&quotes, &trades, &cfg, 30_000, 0.0);
+    if let Some(lab) = &lab {
+        write_csv(
+            &format!("{out}/markout.csv"),
+            "trade_time_ms,side,prior_quote_time_ms,prior_mid,prior_spread,later_quote_time_ms,later_mid,markout_bps",
+            &lab.markout
+                .rows
+                .iter()
+                .map(|r| {
+                    let side = match r.side {
+                        strategy::AggressorSide::Buy => "buy",
+                        strategy::AggressorSide::Sell => "sell",
+                    };
+                    format!(
+                        "{},{},{},{:.4},{:.4},{},{:.4},{:+.4}",
+                        r.trade_time_ms,
+                        side,
+                        r.prior_quote_time_ms,
+                        r.prior_mid,
+                        r.prior_spread,
+                        r.later_quote_time_ms,
+                        r.later_mid,
+                        r.markout_bps
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )?;
+    }
+
     let vp_vals: Vec<f64> = vp.iter().map(|(_, v)| *v).collect();
     let vp_mean = vp_vals.iter().sum::<f64>() / vp_vals.len() as f64;
     let lams: Vec<f64> = lam.iter().filter_map(|w| w.lambda).collect();
@@ -880,13 +974,57 @@ fn export_session(
             "seconds": r.seconds, "seconds_gated": r.seconds_gated,
             "turnover": r.turnover, "inventory_end": r.inventory_end,
         })).unwrap_or(serde_json::Value::Null),
+        "markout_lab": lab.as_ref().map(|lab| {
+            let side = |s: &strategy::MarkoutSideSummary| serde_json::json!({
+                "n_candidates": s.n_candidates, "n_no_prior": s.n_no_prior,
+                "n_covered": s.n_covered, "coverage": s.coverage,
+                "mean_markout": s.mean_markout, "ci_lo": s.ci_lo, "ci_hi": s.ci_hi,
+                "mean_markout_bps": s.mean_markout_bps,
+                "ci_lo_bps": s.ci_lo_bps, "ci_hi_bps": s.ci_hi_bps,
+                "mean_spread": s.mean_spread,
+            });
+            let filter = |o: &strategy::FilterOutcome| serde_json::json!({
+                "seconds_active": o.seconds_active, "seconds_gated": o.seconds_gated,
+                "best_case_fill": o.best_case_fill, "worst_case_fill": o.worst_case_fill,
+                "n_markout_trades": o.n_markout_trades,
+                "mean_adverse_markout_bps": o.mean_adverse_markout_bps,
+            });
+            serde_json::json!({
+                "horizon_ms": lab.markout.horizon_ms,
+                "n_trades": lab.markout.n_trades,
+                "n_no_prior": lab.markout.n_no_prior,
+                "n_covered": lab.markout.n_covered,
+                "coverage": lab.markout.coverage,
+                "buy": side(&lab.markout.buy),
+                "sell": side(&lab.markout.sell),
+                "fill_bounds": {
+                    "seconds_scored": lab.fill_bounds.seconds_scored,
+                    "seconds_classified": lab.fill_bounds.seconds_classified,
+                    "coverage": lab.fill_bounds.coverage,
+                    "n_no_fill": lab.fill_bounds.n_no_fill,
+                    "n_impossible": lab.fill_bounds.n_impossible,
+                    "n_uncertain": lab.fill_bounds.n_uncertain,
+                    "n_possible": lab.fill_bounds.n_possible,
+                    "worst_case_fill": lab.fill_bounds.worst_case_fill,
+                    "best_case_fill": lab.fill_bounds.best_case_fill,
+                    "fill_claim_supported": lab.fill_bounds.fill_claim_supported,
+                },
+                "filters": {
+                    "seconds_scored": lab.filters.seconds_scored,
+                    "always_active": filter(&lab.filters.always_active),
+                    "activity_only": filter(&lab.filters.activity_only),
+                    "selective": filter(&lab.filters.selective),
+                },
+                "note": "Observable post-trade markouts and conservative fill bounds only; synthetic fills are not validation and no real-world maker strategy is observed.",
+            })
+        }).unwrap_or(serde_json::Value::Null),
     });
     std::fs::write(
         format!("{out}/summary.json"),
         serde_json::to_string_pretty(&summary)?,
     )?;
     println!(
-        "exported session -> {out} (vpin.csv, kyle.csv, ofi.csv, speed.csv, calibration.csv, summary.json)"
+        "exported session -> {out} (vpin.csv, kyle.csv, ofi.csv, speed.csv, calibration.csv, markout.csv, summary.json)"
     );
     Ok(())
 }
