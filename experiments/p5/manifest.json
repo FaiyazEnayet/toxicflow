@@ -1,0 +1,820 @@
+{
+  "coverage": {
+    "all": {
+      "max_gap_s": 210616.084,
+      "min_gap_s": 15510.895,
+      "sessions": 26,
+      "span_days": 44.47929364583333,
+      "total_quotes": 466484,
+      "total_trades": 1057229,
+      "utc_start_hours": [
+        1,
+        2,
+        7,
+        14,
+        15,
+        20
+      ],
+      "weekdays": [
+        "Sunday",
+        "Monday",
+        "Wednesday",
+        "Friday"
+      ],
+      "weekend_sessions": 6
+    },
+    "confirmation_time_only": {
+      "max_gap_s": 195034.602,
+      "min_gap_s": 15510.895,
+      "sessions": 6,
+      "span_days": 7.229026458333333,
+      "total_quotes": 107715,
+      "total_trades": 260621,
+      "utc_start_hours": [
+        1,
+        7,
+        14,
+        20
+      ],
+      "weekdays": [
+        "Sunday",
+        "Monday",
+        "Wednesday",
+        "Friday"
+      ],
+      "weekend_sessions": 2
+    },
+    "development": {
+      "max_gap_s": 210616.084,
+      "min_gap_s": 16034.135,
+      "sessions": 20,
+      "span_days": 35.02126622685185,
+      "total_quotes": 358769,
+      "total_trades": 796608,
+      "utc_start_hours": [
+        1,
+        2,
+        7,
+        14,
+        15,
+        20
+      ],
+      "weekdays": [
+        "Sunday",
+        "Monday",
+        "Wednesday",
+        "Friday"
+      ],
+      "weekend_sessions": 4
+    }
+  },
+  "partition_rule": {
+    "confirmation_sessions": 6,
+    "confirmation_status": "untouched in part 1: provenance and time coverage only, no baseline statistics and no model result",
+    "rule": "chronological by first recorded event, partitioned by whole session; sessions never split and never overlap"
+  },
+  "schema": "toxicflow.p5-session-manifest/v1",
+  "sessions": [
+    {
+      "duration_s": 1798.435,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "e2b11c53a979f5807d71289c9855bd4276b78f6e337a58827195da533f76edd9"
+        },
+        "quotes.parquet": {
+          "bytes": 491131,
+          "sha256": "61d6c0e991318f96729cd88f2253ab555460608d737e735c007bfa59a57fd2cb"
+        },
+        "trades.parquet": {
+          "bytes": 479038,
+          "sha256": "b5d61c1bc21b5207db58bf052d74df45f64c949cf60f38fbaba8cebed433ee7a"
+        }
+      },
+      "id": "session-20261030-143624-utc",
+      "n_quotes": 17982,
+      "n_trades": 41911,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1793370986961,
+      "t1_ms": 1793372785396,
+      "utc_hour": 14,
+      "utc_start": "2026-10-30T14:36:26.961Z",
+      "weekday": "Friday"
+    },
+    {
+      "duration_s": 1797.151,
+      "files": {
+        "meta.json": {
+          "bytes": 205,
+          "sha256": "b780bf41f2300c2c746632f116e0ab0f64f7568bba63aa803eb6102034655a0c"
+        },
+        "quotes.parquet": {
+          "bytes": 275712,
+          "sha256": "4da1d9ce73b222de5595cb4bd622c8f745a20e3bb8703d53159bb644c7918ea1"
+        },
+        "trades.parquet": {
+          "bytes": 57296,
+          "sha256": "7b040bfdcb9ddfc9eacb247169f5edee85d3e78bd0111a5d9fda4a769d0f106c"
+        }
+      },
+      "id": "session-20261101-203631-utc",
+      "n_quotes": 17857,
+      "n_trades": 4287,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1793565558338,
+      "t1_ms": 1793567355489,
+      "utc_hour": 20,
+      "utc_start": "2026-11-01T20:39:18.338Z",
+      "weekday": "Sunday"
+    },
+    {
+      "duration_s": 1798.17,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "e6f3d35bcd6bc4e6331983894b7821c79b81127b4295bfb2a157727246241dc4"
+        },
+        "quotes.parquet": {
+          "bytes": 370568,
+          "sha256": "5dd41b78ca5e74977caff8e8e9b93a71ab439c25d9e5ffdab15fb0df0444bced"
+        },
+        "trades.parquet": {
+          "bytes": 132821,
+          "sha256": "9eb1b8cbedc658a1c1e4c4de929d74b1777c62380bf9397d6894d5cb4ec3e406"
+        }
+      },
+      "id": "session-20261102-013620-utc",
+      "n_quotes": 17948,
+      "n_trades": 10697,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1793583389624,
+      "t1_ms": 1793585187794,
+      "utc_hour": 1,
+      "utc_start": "2026-11-02T01:36:29.624Z",
+      "weekday": "Monday"
+    },
+    {
+      "duration_s": 1798.583,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "1acdf02aa161e2d32478dc2104467e8d85436b1b6d94e9f4c54ddaa1fab6a2ae"
+        },
+        "quotes.parquet": {
+          "bytes": 403169,
+          "sha256": "4ce1896786a6dc9a019e95129b60896a9ab49d5e60659acaf91cc75fd26d6a6f"
+        },
+        "trades.parquet": {
+          "bytes": 192179,
+          "sha256": "146008550f8707b7655019808212531aad75eadd35b85583a2ac4af9781630f9"
+        }
+      },
+      "id": "session-20261104-073619-utc",
+      "n_quotes": 17960,
+      "n_trades": 14796,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1793777781771,
+      "t1_ms": 1793779580354,
+      "utc_hour": 7,
+      "utc_start": "2026-11-04T07:36:21.771Z",
+      "weekday": "Wednesday"
+    },
+    {
+      "duration_s": 1799.138,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "caf7004f614418a73efbaa204f49235954b98b56b755e320b065844bb9ecf13d"
+        },
+        "quotes.parquet": {
+          "bytes": 568828,
+          "sha256": "87d1ca9be706eee710b4a06c77cc83ef27098eb5ec2efbb479668d2351012c90"
+        },
+        "trades.parquet": {
+          "bytes": 904632,
+          "sha256": "f30b0e622247014d38100cdb7755b692372f28f741018896e1677b23b2e03562"
+        }
+      },
+      "id": "session-20261106-143623-utc",
+      "n_quotes": 17981,
+      "n_trades": 79316,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1793975785510,
+      "t1_ms": 1793977584648,
+      "utc_hour": 14,
+      "utc_start": "2026-11-06T14:36:25.510Z",
+      "weekday": "Friday"
+    },
+    {
+      "duration_s": 1798.833,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "7aed25a5d703e6d021c9e1492028a6f11fdb47af47a50158164fa0a4fea86cd4"
+        },
+        "quotes.parquet": {
+          "bytes": 472517,
+          "sha256": "40b842111c2ff7196ed70abf65e8b01d6c22f1cfc0d1f84e2e9acff765ec22bf"
+        },
+        "trades.parquet": {
+          "bytes": 263802,
+          "sha256": "0e872c6cd5600a1d3baeb5fed3663595cc286bda4bf1b0264998f14e49f57962"
+        }
+      },
+      "id": "session-20261109-013633-utc",
+      "n_quotes": 17975,
+      "n_trades": 22032,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1794188200732,
+      "t1_ms": 1794189999565,
+      "utc_hour": 1,
+      "utc_start": "2026-11-09T01:36:40.732Z",
+      "weekday": "Monday"
+    },
+    {
+      "duration_s": 1797.952,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "b23d60d4148c09ac0c9984d72cb091bc9b966a51ba430b9d561c803de0558b3c"
+        },
+        "quotes.parquet": {
+          "bytes": 407199,
+          "sha256": "1b99f9e8bbf9a9bcdfbe0fd7874ca6e88d894b770ebcad0a1d2a6057b5d91ca6"
+        },
+        "trades.parquet": {
+          "bytes": 191143,
+          "sha256": "606697a3ee97229371bfe74d8b1dbc00e5880007431414cf99a1b90d3942566a"
+        }
+      },
+      "id": "session-20261111-073704-utc",
+      "n_quotes": 17939,
+      "n_trades": 16786,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1794382627524,
+      "t1_ms": 1794384425476,
+      "utc_hour": 7,
+      "utc_start": "2026-11-11T07:37:07.524Z",
+      "weekday": "Wednesday"
+    },
+    {
+      "duration_s": 1798.247,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "86fb121cc7ea86f1ff29757bda168b95ca3303120a7ffc751bc51ed9fe8652c4"
+        },
+        "quotes.parquet": {
+          "bytes": 537224,
+          "sha256": "4826aff41ef84183dbcaee2e80fbe43e7ba0370e06ae54a1b3d8abf5464a0c42"
+        },
+        "trades.parquet": {
+          "bytes": 573445,
+          "sha256": "7c4554f637d1d8246f84312fbc0d81080f30a2ac34790af7dec94f496f6a187f"
+        }
+      },
+      "id": "session-20261113-150144-utc",
+      "n_quotes": 17973,
+      "n_trades": 53935,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1794582114241,
+      "t1_ms": 1794583912488,
+      "utc_hour": 15,
+      "utc_start": "2026-11-13T15:01:54.241Z",
+      "weekday": "Friday"
+    },
+    {
+      "duration_s": 1795.761,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "a4da8a030b154fe83a6ca7fcada9d25805a934b43250a352cd0ff4544c9e9473"
+        },
+        "quotes.parquet": {
+          "bytes": 340262,
+          "sha256": "2f8ebf7cbc0f316065acdce3ac635344bc2680eb8dd05df692a5440357e29557"
+        },
+        "trades.parquet": {
+          "bytes": 191604,
+          "sha256": "b06adf35cc168f45894d4283708feaebdf07e55ff3fe006790cc770377d97ebb"
+        }
+      },
+      "id": "session-20261115-203649-utc",
+      "n_quotes": 17841,
+      "n_trades": 20831,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1794775022774,
+      "t1_ms": 1794776818535,
+      "utc_hour": 20,
+      "utc_start": "2026-11-15T20:37:02.774Z",
+      "weekday": "Sunday"
+    },
+    {
+      "duration_s": 1798.568,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "2b215103888c297a5d3ce4b23eaa1d3521ea0ee3c3a11d112b8ffed414460b19"
+        },
+        "quotes.parquet": {
+          "bytes": 444201,
+          "sha256": "3e3639aad34671a237c871ff1e5fe89b9e855acb749bc6b4af90077b3d61f83d"
+        },
+        "trades.parquet": {
+          "bytes": 261162,
+          "sha256": "5581d8539e6f4b9480d7deb86fac1d2458f3fabc576a579c5f649ea463916aeb"
+        }
+      },
+      "id": "session-20261116-023428-utc",
+      "n_quotes": 17943,
+      "n_trades": 22503,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1794796472495,
+      "t1_ms": 1794798271063,
+      "utc_hour": 2,
+      "utc_start": "2026-11-16T02:34:32.495Z",
+      "weekday": "Monday"
+    },
+    {
+      "duration_s": 1797.468,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "650691eb591768045a217561f2c75f835bccf2adb11d3fe3349558c7f9b69cfc"
+        },
+        "quotes.parquet": {
+          "bytes": 415069,
+          "sha256": "81488203ffa19eed38492d654c351cd06354b4c5a5b400f4b1b68cf3250fd3e8"
+        },
+        "trades.parquet": {
+          "bytes": 197314,
+          "sha256": "b1bb21d8cb04fede3a3748c5c6b7528a970ad1c6d8860610d0e7d30273ccf79e"
+        }
+      },
+      "id": "session-20261118-073654-utc",
+      "n_quotes": 17981,
+      "n_trades": 15183,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1794987416509,
+      "t1_ms": 1794989213977,
+      "utc_hour": 7,
+      "utc_start": "2026-11-18T07:36:56.509Z",
+      "weekday": "Wednesday"
+    },
+    {
+      "duration_s": 1797.829,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "933f42236a3791eed1d37fc9b1477104785e7e7e1c3a562e63958c2b89a62934"
+        },
+        "quotes.parquet": {
+          "bytes": 562782,
+          "sha256": "4420328ac09c98611afe7c3649a0a872c10475d82a5b3b4b76bcb4b51db93348"
+        },
+        "trades.parquet": {
+          "bytes": 663414,
+          "sha256": "87d1ef1febef50436cb44498e1817eaf238b64e316fa41f5b3b14ee990652787"
+        }
+      },
+      "id": "session-20261120-143644-utc",
+      "n_quotes": 17975,
+      "n_trades": 59326,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1795185415951,
+      "t1_ms": 1795187213780,
+      "utc_hour": 14,
+      "utc_start": "2026-11-20T14:36:55.951Z",
+      "weekday": "Friday"
+    },
+    {
+      "duration_s": 1798.675,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "68cdb9ac2fef4fe90ad3762da55ffaeb42a6c9e0f453eb0c606ea2f6210f9799"
+        },
+        "quotes.parquet": {
+          "bytes": 370482,
+          "sha256": "807a128fbbc1d8a118f135d70d626c08cb93ea8bc790e297fefcb023c1acc292"
+        },
+        "trades.parquet": {
+          "bytes": 234281,
+          "sha256": "e68923ba8a9dcde363a3c70c4135bccaa54c78f77b0a0acbe0aa4152dd90ca3c"
+        }
+      },
+      "id": "session-20261122-203645-utc",
+      "n_quotes": 17769,
+      "n_trades": 19774,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1795379813594,
+      "t1_ms": 1795381612269,
+      "utc_hour": 20,
+      "utc_start": "2026-11-22T20:36:53.594Z",
+      "weekday": "Sunday"
+    },
+    {
+      "duration_s": 1798.938,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "2262e86aad5fa19df43e2db4a970c8fe27582c0b0438576c439f3fb3aaec5501"
+        },
+        "quotes.parquet": {
+          "bytes": 467121,
+          "sha256": "da091f7dd39d0c269b7eb1a7cf8ebb554fc865fdbb2c8c1904b75e4b13803d00"
+        },
+        "trades.parquet": {
+          "bytes": 248661,
+          "sha256": "3c6405313bd1a739cfb237e9765e5b59e8e00578fe1c10c01af98cca5b3b36c4"
+        }
+      },
+      "id": "session-20261123-013627-utc",
+      "n_quotes": 17965,
+      "n_trades": 20771,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1795397793561,
+      "t1_ms": 1795399592499,
+      "utc_hour": 1,
+      "utc_start": "2026-11-23T01:36:33.561Z",
+      "weekday": "Monday"
+    },
+    {
+      "duration_s": 1798.514,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "0a3a81bc24dd5fe78d9ab582672558e182b5b563dea04f28cf1542d85413c187"
+        },
+        "quotes.parquet": {
+          "bytes": 522718,
+          "sha256": "62bd44f47ebebada1a0b08183645cf1a084ec9dbcecf232c9e03c73858a3ed0c"
+        },
+        "trades.parquet": {
+          "bytes": 492474,
+          "sha256": "a29f58299da2da9978e160c1af5a1ef48a2c037fc2e6459d7a3152f9e26813eb"
+        }
+      },
+      "id": "session-20261125-073659-utc",
+      "n_quotes": 17973,
+      "n_trades": 42904,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1795592226559,
+      "t1_ms": 1795594025073,
+      "utc_hour": 7,
+      "utc_start": "2026-11-25T07:37:06.559Z",
+      "weekday": "Wednesday"
+    },
+    {
+      "duration_s": 1798.795,
+      "files": {
+        "meta.json": {
+          "bytes": 207,
+          "sha256": "c28b920137c1f00716a73bc42d669bb3756400858a9eff7712fb3480678b92e8"
+        },
+        "quotes.parquet": {
+          "bytes": 647368,
+          "sha256": "5cf33199780227b8fa2ad9b16bc9e092b359e9f036fd86bcdf1ad36a8d60e782"
+        },
+        "trades.parquet": {
+          "bytes": 1588780,
+          "sha256": "5a5a00d0919c1a559bcebb66cbc43773225eafc3c199cbd20c87f639a6d45ca3"
+        }
+      },
+      "id": "session-20261127-143641-utc",
+      "n_quotes": 17977,
+      "n_trades": 134375,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1795790204085,
+      "t1_ms": 1795792002880,
+      "utc_hour": 14,
+      "utc_start": "2026-11-27T14:36:44.085Z",
+      "weekday": "Friday"
+    },
+    {
+      "duration_s": 1797.026,
+      "files": {
+        "meta.json": {
+          "bytes": 205,
+          "sha256": "18ac5fb50b37d857a5fd0c112450130635308615e79633674948e3f18c2dd9ac"
+        },
+        "quotes.parquet": {
+          "bytes": 371198,
+          "sha256": "d5b70e92592d7342acc366231fb5585ccefc1b81d8b1f74c76fb8ce71c22c15f"
+        },
+        "trades.parquet": {
+          "bytes": 332189,
+          "sha256": "a1ae7b81b97e7bbb2c07bb224ae8d9d8ab2850ecb972f20f0e7bbc660723add1"
+        }
+      },
+      "id": "session-20261129-203646-utc",
+      "n_quotes": 17839,
+      "n_trades": 29337,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1795984610135,
+      "t1_ms": 1795986407161,
+      "utc_hour": 20,
+      "utc_start": "2026-11-29T20:36:50.135Z",
+      "weekday": "Sunday"
+    },
+    {
+      "duration_s": 1797.907,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "57afc2b175a5f338ec1c442e869063f9eae66b79032ef5de956c749f1b821d36"
+        },
+        "quotes.parquet": {
+          "bytes": 498537,
+          "sha256": "3430ec86a3f8b55760782f51b74c1c89ff88a8cc50adfbb9409bf20cb56a9688"
+        },
+        "trades.parquet": {
+          "bytes": 395335,
+          "sha256": "090b8bb71babf1e02368c670042453a67c2d5a07c11fc5c39b7f0f9a108e9336"
+        }
+      },
+      "id": "session-20261130-013632-utc",
+      "n_quotes": 17971,
+      "n_trades": 37082,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1796002602030,
+      "t1_ms": 1796004399937,
+      "utc_hour": 1,
+      "utc_start": "2026-11-30T01:36:42.030Z",
+      "weekday": "Monday"
+    },
+    {
+      "duration_s": 1797.879,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "a5c6257117defb43a20a5a36a135274b887b12fc639a14bc06843ea58cf31453"
+        },
+        "quotes.parquet": {
+          "bytes": 454897,
+          "sha256": "6e45681cd7ce5cacdf9428ce312a1b60b684c8a9d1886800d1580c87db07c759"
+        },
+        "trades.parquet": {
+          "bytes": 448072,
+          "sha256": "a1888f0fa8eb82585f65e54e6c32187a8e5aa9e1cbecee20faf3cd4965419087"
+        }
+      },
+      "id": "session-20261202-073659-utc",
+      "n_quotes": 17942,
+      "n_trades": 37381,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1796197022051,
+      "t1_ms": 1796198819930,
+      "utc_hour": 7,
+      "utc_start": "2026-12-02T07:37:02.051Z",
+      "weekday": "Wednesday"
+    },
+    {
+      "duration_s": 1798.534,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "f378927c4ac70bbfed87f79f9e7810104ca1aab774418bc52f5469e767610ddc"
+        },
+        "quotes.parquet": {
+          "bytes": 624815,
+          "sha256": "daa952e586a58327c7353d0fe656850e56dcd592dd93cdeb96fd5159e18b4cb6"
+        },
+        "trades.parquet": {
+          "bytes": 1209192,
+          "sha256": "9e7bdfa9c1f7fdcb6f58cfe5f1ccb5b5d7f071f5c940e2148b65dded5a111f6d"
+        }
+      },
+      "id": "session-20261204-143657-utc",
+      "n_quotes": 17978,
+      "n_trades": 113381,
+      "partition": "development",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1796395025829,
+      "t1_ms": 1796396824363,
+      "utc_hour": 14,
+      "utc_start": "2026-12-04T14:37:05.829Z",
+      "weekday": "Friday"
+    },
+    {
+      "duration_s": 1798.226,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "00804bd487253bb938e13d6135463d1ef12650a015ffe52cccf8bf5ac2a7373e"
+        },
+        "quotes.parquet": {
+          "bytes": 459846,
+          "sha256": "5da64831625ad8d07373bc90ed6d8f4700f4bc1d040f4987103f40396451edce"
+        },
+        "trades.parquet": {
+          "bytes": 351254,
+          "sha256": "b1d92e68cd9369b95b227539972db88c028fd429a9671d4e20c3a34301dcc854"
+        }
+      },
+      "id": "session-20261206-203647-utc",
+      "n_quotes": 17944,
+      "n_trades": 28077,
+      "partition": "confirmation",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1796589410046,
+      "t1_ms": 1796591208272,
+      "utc_hour": 20,
+      "utc_start": "2026-12-06T20:36:50.046Z",
+      "weekday": "Sunday"
+    },
+    {
+      "duration_s": 1798.941,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "189ff63e82a9a85643e253e94a9fdb5e4aaaa257bd9191990230268a23370c49"
+        },
+        "quotes.parquet": {
+          "bytes": 555581,
+          "sha256": "838a923985e3a48cab4dd78fdcc1b59654712a81ff6280c6e831dc366c5a25a1"
+        },
+        "trades.parquet": {
+          "bytes": 621400,
+          "sha256": "339899ec66b16aac85d618f6271d8524509051b67187938aa10c7a1566588de5"
+        }
+      },
+      "id": "session-20261207-013631-utc",
+      "n_quotes": 17983,
+      "n_trades": 49912,
+      "partition": "confirmation",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1796607396725,
+      "t1_ms": 1796609195666,
+      "utc_hour": 1,
+      "utc_start": "2026-12-07T01:36:36.725Z",
+      "weekday": "Monday"
+    },
+    {
+      "duration_s": 1798.858,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "f2ded9d21e8911069214a39b790e93b55fd925653b888884f83c4cd6873d721a"
+        },
+        "quotes.parquet": {
+          "bytes": 491020,
+          "sha256": "ecd5fee7290c251b55027e1ed84b4dd08b6efcbf7d6b322e3e208d1fcf3bc27b"
+        },
+        "trades.parquet": {
+          "bytes": 324072,
+          "sha256": "2d83844dda176e43a9a13e37683b63209fefa59501ab17e1ae0401251495e4c0"
+        }
+      },
+      "id": "session-20261209-075619-utc",
+      "n_quotes": 17974,
+      "n_trades": 27441,
+      "partition": "confirmation",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1796802981415,
+      "t1_ms": 1796804780273,
+      "utc_hour": 7,
+      "utc_start": "2026-12-09T07:56:21.415Z",
+      "weekday": "Wednesday"
+    },
+    {
+      "duration_s": 1799.037,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "8e0d9e1275e8d207f77a7d898b1fed18f1c627dfb19822a70898505bb9570d0b"
+        },
+        "quotes.parquet": {
+          "bytes": 627414,
+          "sha256": "1e9ab1d59bbd6b48299487a8f578757e96f3dd2bccfc373279d497b591a3ec74"
+        },
+        "trades.parquet": {
+          "bytes": 1110424,
+          "sha256": "97fdcff439b71c0a392d5cff1343cbde36661f7aa8845279c25539bb1cf36eac"
+        }
+      },
+      "id": "session-20261211-143649-utc",
+      "n_quotes": 17982,
+      "n_trades": 104953,
+      "partition": "confirmation",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1796999814875,
+      "t1_ms": 1797001613912,
+      "utc_hour": 14,
+      "utc_start": "2026-12-11T14:36:54.875Z",
+      "weekday": "Friday"
+    },
+    {
+      "duration_s": 1797.66,
+      "files": {
+        "meta.json": {
+          "bytes": 205,
+          "sha256": "97f6445d4a055f7fa722bb644ceae9cfa463bf2177776b68a9739a76ea084ecc"
+        },
+        "quotes.parquet": {
+          "bytes": 340440,
+          "sha256": "2fa8861c2798f773b7ef394c336ae878312d45ba19ce6556ae1dbb95e356f902"
+        },
+        "trades.parquet": {
+          "bytes": 99583,
+          "sha256": "a42003087209cd9f99e1e5fb7697aec5f2adfe75434bd4e3bec16b59fca8d791"
+        }
+      },
+      "id": "session-20261213-204808-utc",
+      "n_quotes": 17860,
+      "n_trades": 8465,
+      "partition": "confirmation",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1797194890484,
+      "t1_ms": 1797196688144,
+      "utc_hour": 20,
+      "utc_start": "2026-12-13T20:48:10.484Z",
+      "weekday": "Sunday"
+    },
+    {
+      "duration_s": 1798.893,
+      "files": {
+        "meta.json": {
+          "bytes": 206,
+          "sha256": "4fe2b6adafa99125287125f018be22d46b137d8ddcea6e574ce57b24b7010757"
+        },
+        "quotes.parquet": {
+          "bytes": 505077,
+          "sha256": "e2089c8f249c702fca02af68624a749f13b40d2c760f9644b185df4b0ff6d019"
+        },
+        "trades.parquet": {
+          "bytes": 449633,
+          "sha256": "49508871b762d7386402fcffd3cad09d50dd7ad35fea865c9bb7bd1fce9eb248"
+        }
+      },
+      "id": "session-20261214-013630-utc",
+      "n_quotes": 17972,
+      "n_trades": 41773,
+      "partition": "confirmation",
+      "resyncs": 1,
+      "symbol": "BTCUSDT",
+      "t0_ms": 1797212199039,
+      "t1_ms": 1797213997932,
+      "utc_hour": 1,
+      "utc_start": "2026-12-14T01:36:39.039Z",
+      "weekday": "Monday"
+    }
+  ],
+  "source_contract": {
+    "capture": "independent sessions recorded by the toxicflow recorder from public market-data endpoints, no account or API key",
+    "raw_data": "raw captures stay local and are not committed; this manifest records SHA-256 checksums, byte counts, and session metadata only",
+    "rest_endpoint": "https://data-api.binance.vision",
+    "session_rule": "one capture directory per session; failed empty captures are excluded and never relabelled",
+    "streams": [
+      "aggTrade",
+      "depth@100ms"
+    ],
+    "symbol": "BTCUSDT",
+    "ws_endpoint": "wss://data-stream.binance.vision"
+  },
+  "study": "P5 multi-session regime transfer and falsification, part 1 of 2"
+}
