@@ -1,8 +1,50 @@
 //! Live recording from Binance market-data streams (no API key).
 //!
-//! Combined stream over the market-data-only host:
-//!   wss://data-stream.binance.vision/stream?streams=<s>@aggTrade/<s>@depth@100ms
-//! Snapshots come from https://data-api.binance.vision/api/v3/depth.
+//! # Feed specification
+//!
+//! - Stream: `wss://data-stream.binance.vision/stream?streams=<s>@aggTrade/<s>@depth@100ms`
+//!   where `<s>` is the lowercase symbol (for example `btcusdt`). The
+//!   depth leg is the diff-depth stream aggregated by the venue to
+//!   100 ms updates: each `depthUpdate` message carries the aggregated
+//!   level changes for its window, with first and last update ids
+//!   (`U`, `u`) spanning every individual book update the window
+//!   folded in.
+//! - Snapshot: `GET https://data-api.binance.vision/api/v3/depth?symbol=<S>&limit=1000`,
+//!   the top 1000 levels per side with a `lastUpdateId`. A merge only
+//!   commits when the first buffered diff not covered by the snapshot
+//!   straddles it (`U <= lastUpdateId + 1 <= u`); otherwise a fresher
+//!   snapshot is fetched.
+//! - Clocks: every recorded timestamp is exchange time, never local
+//!   receipt time. A depth record's `time_ms` and the quote it
+//!   produces carry the message event time (`E`); a trade record's
+//!   `time_ms` carries the trade time (`T`). No local receive
+//!   timestamp is recorded anywhere, so event-to-arrival latency
+//!   cannot be recovered from a capture. Snapshot records carry no
+//!   timestamp at all, only `lastUpdateId` and the levels.
+//! - Validation: wire prices and quantities enter as decimal strings
+//!   and must parse to finite numbers, prices strictly positive,
+//!   quantities non-negative (zero removes a level); update ids must
+//!   be in range and continuous. The book stores prices as integer
+//!   ticks at a 1e-8 representation scale and rejects prices that are
+//!   not representable at that scale. The recorder does not fetch or
+//!   enforce the symbol's exchange tick-size or lot-step filters, so
+//!   tick/step conformance rests on the venue sending only conforming
+//!   levels; what is enforced locally is the finite, positive, and
+//!   representable rule above.
+//! - Observable semantics: the feed exposes aggregate quantity per
+//!   price level. A level's quantity going to zero (an aggregate
+//!   deletion) is observable, as is every aggregate quantity change.
+//!   Individual order cancellations, order ids, and queue position
+//!   are not observable, and a 100 ms window does not reveal the
+//!   order of changes inside it. Captures from this recorder are
+//!   therefore not equivalent to a message-by-message order-event
+//!   feed such as LOBSTER, and no such equivalence is claimed.
+//! - Journal: each successful snapshot merge journals the snapshot
+//!   record followed by every buffered diff the merge applied, in
+//!   buffer order, so the first depth record after a snapshot
+//!   straddles its `lastUpdateId` and the book reconstructs from the
+//!   journal alone from the first quote on. The same holds on resync
+//!   after a gap. A failed merge journals nothing.
 //!
 //! Book synchronization lives in `booksync`: one shared state machine
 //! with transactional snapshot merges. This module owns the network
@@ -131,9 +173,10 @@ impl Session {
 
     /// Start the session journal under a session id. Only events the
     /// sync machine commits are journaled: a snapshot record for each
-    /// successful merge (the recovery boundary), a depth record for
-    /// each applied update, and a trade record for each recorded
-    /// trade. A failed merge journals nothing.
+    /// successful merge (the recovery boundary) followed by a depth
+    /// record for every buffered update that merge applied, a depth
+    /// record for each later applied update, and a trade record for
+    /// each recorded trade. A failed merge journals nothing.
     pub fn begin_journal(&mut self, session_id: &str, symbol: &str) {
         self.journal = JournalCore::new(session_id, JOURNAL_BATCH_SIZE, JOURNAL_MAX_PENDING);
         self.journal.append(JournalRecord::SessionStart {
@@ -225,16 +268,41 @@ impl Session {
         }
     }
 
-    /// Transactional merge of an already-validated snapshot.
+    /// Transactional merge of an already-validated snapshot. On
+    /// success the journal receives the snapshot record and then a
+    /// depth record for every buffered update the merge applied, in
+    /// buffer order: those bridging updates are what carry the book
+    /// from the snapshot to the live stream, and without them the
+    /// journal's first depth record would start past the snapshot
+    /// and reconstruction would be wrong until stale levels happened
+    /// to be overwritten. The first journaled depth record therefore
+    /// straddles `last_update_id`. A failed merge journals nothing.
     pub fn merge_snapshot_data(&mut self, snap: &SnapshotData) -> bool {
         let mut pending_quotes = Vec::new();
-        match self.sync.merge_snapshot(snap, &mut pending_quotes) {
+        let mut applied_events = Vec::new();
+        match self
+            .sync
+            .merge_snapshot_applied(snap, &mut pending_quotes, &mut applied_events)
+        {
             MergeOutcome::Synced { .. } => {
                 self.journal.append(JournalRecord::Snapshot {
                     last_update_id: snap.last_update_id,
                     bids: snap.bids.clone(),
                     asks: snap.asks.clone(),
                 });
+                for ev in applied_events {
+                    self.journal.append(JournalRecord::Depth {
+                        time_ms: ev.event_ms,
+                        u_first: ev.u_first,
+                        u_last: ev.u_last,
+                        bids: ev.bids,
+                        asks: ev.asks,
+                    });
+                }
+                // The book is synced; an outstanding snapshot fetch is
+                // moot and must not merge over the synced book later.
+                self.syncing = false;
+                self.pending = None;
                 for (event_ms, (bp, bq, ap, aq)) in pending_quotes {
                     self.quotes.push(Quote {
                         time_ms: event_ms,
@@ -730,8 +798,10 @@ mod tests {
         let kinds: Vec<&str> = batch.entries.iter().map(|e| e.record.kind_str()).collect();
         assert_eq!(kinds, vec!["session_start"]);
 
-        // A committed session journals start, snapshot, depth, trade
-        // in order; a zero-quantity trade is not recorded anywhere.
+        // A committed session journals start, snapshot, the bridging
+        // depth update the merge applied, the next live depth update,
+        // and the trade, in order; a zero-quantity trade is not
+        // recorded anywhere.
         let mut s = Session::new();
         s.begin_journal("sess-ok", "BTCUSDT");
         buffer(&mut s, &depth_event(101, 101, &[], &[]));
@@ -746,9 +816,25 @@ mod tests {
         let core = std::mem::replace(&mut s.journal, JournalCore::new("x", 8, 2));
         let batch = core.finish().expect("journal has records");
         let kinds: Vec<&str> = batch.entries.iter().map(|e| e.record.kind_str()).collect();
-        assert_eq!(kinds, vec!["session_start", "snapshot", "depth", "trade"]);
+        assert_eq!(
+            kinds,
+            vec!["session_start", "snapshot", "depth", "depth", "trade"]
+        );
         let seqs: Vec<u64> = batch.entries.iter().map(|e| e.seq).collect();
-        assert_eq!(seqs, vec![0, 1, 2, 3]);
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4]);
+        // The first depth record is the bridging update the merge
+        // applied (101), not the first live update after it (102).
+        let depth_ids: Vec<(i64, i64)> = batch
+            .entries
+            .iter()
+            .filter_map(|e| match &e.record {
+                JournalRecord::Depth {
+                    u_first, u_last, ..
+                } => Some((*u_first, *u_last)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(depth_ids, vec![(101, 101), (102, 102)]);
     }
 
     /// Serializes tests that mutate the proxy env vars (process-global).

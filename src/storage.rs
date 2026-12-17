@@ -849,12 +849,9 @@ fn col_str(
     Ok(out)
 }
 
-/// Read a journal directory back, in segment order. Every record is
-/// validated before it is returned: sequence numbers must be
-/// contiguous from zero, the session id must not change, the kind
-/// column must match the payload, and each payload must match its
-/// stored checksum. Incomplete `.tmp` segments are ignored.
-pub fn replay_journal(dir: &Path) -> Result<JournalReplay, StorageError> {
+/// The segment files in a journal directory, in segment order.
+/// Incomplete `.tmp` segments are not segments and are left out.
+fn journal_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, StorageError> {
     let rd = std::fs::read_dir(dir).map_err(|e| StorageError::Io(e.to_string()))?;
     let mut segments: Vec<(u64, PathBuf)> = Vec::new();
     for entry in rd {
@@ -866,6 +863,16 @@ pub fn replay_journal(dir: &Path) -> Result<JournalReplay, StorageError> {
         }
     }
     segments.sort();
+    Ok(segments)
+}
+
+/// Read a journal directory back, in segment order. Every record is
+/// validated before it is returned: sequence numbers must be
+/// contiguous from zero, the session id must not change, the kind
+/// column must match the payload, and each payload must match its
+/// stored checksum. Incomplete `.tmp` segments are ignored.
+pub fn replay_journal(dir: &Path) -> Result<JournalReplay, StorageError> {
+    let segments = journal_segments(dir)?;
     if segments.is_empty() {
         return Err(StorageError::Io(format!(
             "no journal segments in {}",
@@ -941,6 +948,372 @@ pub fn replay_journal(dir: &Path) -> Result<JournalReplay, StorageError> {
         session_id: session_id.unwrap_or_default(),
         records,
         digest,
+    })
+}
+
+/// Per-segment facts for a capture log: the segment file name, the
+/// SHA-256 of its exact bytes, its row count, and its byte count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalSegmentReport {
+    pub file_name: String,
+    pub sha256: String,
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+/// The outcome of validating one session journal directory. The
+/// journal is valid only when `violations` is empty; every problem
+/// found is listed, with the segment, row, or sequence number needed
+/// to locate it. Segment hashes and row counts are reported whether
+/// or not the journal is valid, so a capture log can record exactly
+/// what was on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalValidation {
+    pub session_id: Option<String>,
+    pub segments: Vec<JournalSegmentReport>,
+    pub records: u64,
+    pub snapshots: u64,
+    pub depth_records: u64,
+    pub trades: u64,
+    pub violations: Vec<String>,
+}
+
+impl JournalValidation {
+    pub fn is_valid(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    /// The validation report as plain log lines, one fact per line,
+    /// suitable for pasting into a capture log.
+    pub fn render_log(&self) -> String {
+        let mut out = String::new();
+        out.push_str(if self.is_valid() {
+            "journal_validation: ok\n"
+        } else {
+            "journal_validation: FAILED\n"
+        });
+        out.push_str(&format!(
+            "session_id: {}\n",
+            self.session_id.as_deref().unwrap_or("(none)")
+        ));
+        for seg in &self.segments {
+            out.push_str(&format!(
+                "segment {} sha256={} rows={} bytes={}\n",
+                seg.file_name, seg.sha256, seg.rows, seg.bytes
+            ));
+        }
+        out.push_str(&format!(
+            "records: {} snapshots: {} depth_records: {} trades: {}\n",
+            self.records, self.snapshots, self.depth_records, self.trades
+        ));
+        for v in &self.violations {
+            out.push_str(&format!("violation: {v}\n"));
+        }
+        out
+    }
+}
+
+fn check_levels(seq: usize, side: &str, levels: &[(f64, f64)], violations: &mut Vec<String>) {
+    for (i, (price, qty)) in levels.iter().enumerate() {
+        if !price.is_finite() || *price <= 0.0 {
+            violations.push(format!(
+                "seq {seq}: {side} level {i} has invalid price {price}"
+            ));
+        }
+        if !qty.is_finite() || *qty < 0.0 {
+            violations.push(format!(
+                "seq {seq}: {side} level {i} has invalid quantity {qty}"
+            ));
+        }
+    }
+}
+
+/// Record-level journal validation, independent of the segment files:
+/// session framing, depth update-id continuity, and the snapshot
+/// straddle rule. Returns every violation found; an empty list means
+/// the record sequence is a complete, gap-free capture whose book
+/// reconstructs from the journal alone. In particular the first
+/// depth record after each snapshot must straddle the snapshot
+/// (`u_first <= last_update_id + 1 <= u_last`): a journal written
+/// before the bridging updates were recorded fails here with the
+/// size of the gap, instead of reconstructing a silently wrong book.
+pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
+    let mut violations = Vec::new();
+    if records.is_empty() {
+        violations.push("journal has no records".to_string());
+        return violations;
+    }
+    if !matches!(records[0], JournalRecord::SessionStart { .. }) {
+        violations.push(format!(
+            "seq 0: first record is {}, expected session_start",
+            records[0].kind_str()
+        ));
+    }
+    let mut snapshots = 0u64;
+    let mut pending_snapshot: Option<i64> = None;
+    let mut prev_u_last: Option<i64> = None;
+    let mut session_ended = false;
+    for (seq, record) in records.iter().enumerate() {
+        if session_ended {
+            violations.push(format!(
+                "seq {seq}: {} record after session_end",
+                record.kind_str()
+            ));
+            continue;
+        }
+        match record {
+            JournalRecord::SessionStart { .. } => {
+                if seq != 0 {
+                    violations.push(format!("seq {seq}: session_start is not the first record"));
+                }
+            }
+            JournalRecord::Snapshot {
+                last_update_id,
+                bids,
+                asks,
+            } => {
+                snapshots += 1;
+                if *last_update_id < 0 {
+                    violations.push(format!(
+                        "seq {seq}: snapshot last_update_id {last_update_id} is negative"
+                    ));
+                }
+                check_levels(seq, "bid", bids, &mut violations);
+                check_levels(seq, "ask", asks, &mut violations);
+                pending_snapshot = Some(*last_update_id);
+                prev_u_last = None;
+            }
+            JournalRecord::Depth {
+                time_ms,
+                u_first,
+                u_last,
+                bids,
+                asks,
+            } => {
+                if *time_ms < 0 {
+                    violations.push(format!("seq {seq}: depth time_ms {time_ms} is negative"));
+                }
+                if *u_first < 1 || *u_last < *u_first {
+                    violations.push(format!(
+                        "seq {seq}: depth update id range [{u_first}, {u_last}] is out of order"
+                    ));
+                }
+                check_levels(seq, "bid", bids, &mut violations);
+                check_levels(seq, "ask", asks, &mut violations);
+                if snapshots == 0 {
+                    violations.push(format!("seq {seq}: depth record before the first snapshot"));
+                } else if let Some(snap_id) = pending_snapshot.take() {
+                    // Straddle: u_first <= snap_id + 1 <= u_last.
+                    if !(*u_first <= snap_id + 1 && snap_id < *u_last) {
+                        let missing = (u_first - (snap_id + 1)).max(0);
+                        violations.push(format!(
+                            "seq {seq}: first depth after snapshot does not straddle \
+                             last_update_id {snap_id}: U={u_first} u={u_last} \
+                             ({missing} update ids missing at the join)"
+                        ));
+                    }
+                } else if let Some(prev) = prev_u_last {
+                    if *u_first > prev + 1 {
+                        violations.push(format!(
+                            "seq {seq}: depth update id gap: U={u_first} follows u={prev} \
+                             ({} update ids missing)",
+                            u_first - prev - 1
+                        ));
+                    }
+                    if *u_last < prev {
+                        violations.push(format!(
+                            "seq {seq}: depth u={u_last} goes backwards past previous u={prev}"
+                        ));
+                    }
+                }
+                prev_u_last = Some(prev_u_last.map_or(*u_last, |p| p.max(*u_last)));
+            }
+            JournalRecord::Trade {
+                time_ms,
+                price,
+                qty,
+                ..
+            } => {
+                if *time_ms < 0 {
+                    violations.push(format!("seq {seq}: trade time_ms {time_ms} is negative"));
+                }
+                if !price.is_finite() || *price <= 0.0 {
+                    violations.push(format!("seq {seq}: trade price {price} is not positive"));
+                }
+                if !qty.is_finite() || *qty <= 0.0 {
+                    violations.push(format!("seq {seq}: trade quantity {qty} is not positive"));
+                }
+            }
+            JournalRecord::Overflow { dropped } => {
+                violations.push(format!(
+                    "seq {seq}: journal overflow, {dropped} records were dropped; \
+                     the journal is incomplete"
+                ));
+            }
+            JournalRecord::SessionEnd { records: claimed } => {
+                session_ended = true;
+                if *claimed != seq as u64 {
+                    violations.push(format!(
+                        "seq {seq}: session_end claims {claimed} records before it, found {seq}"
+                    ));
+                }
+            }
+        }
+    }
+    if snapshots == 0 {
+        violations.push("journal has no snapshot record; the book never synced".to_string());
+    }
+    if !session_ended {
+        violations.push(
+            "journal has no session_end record; the capture is incomplete or still running"
+                .to_string(),
+        );
+    }
+    violations
+}
+
+/// Validate a session journal directory end to end and report
+/// per-segment SHA-256 hashes and row counts for the capture log.
+/// Checks, failing closed with an explicit diagnostic for each
+/// violation: segment indices contiguous from zero with no duplicate
+/// or incomplete `.tmp` segment left behind, every payload matching
+/// its stored checksum, sequence numbers contiguous from zero, one
+/// session id throughout, kind and time columns matching each
+/// payload, and the record-level rules of
+/// [`validate_journal_records`] (depth update-id continuity and the
+/// snapshot straddle for every snapshot). An unreadable directory or
+/// a directory with no segments is an error, not a report.
+pub fn validate_journal_dir(dir: &Path) -> Result<JournalValidation, StorageError> {
+    let segments = journal_segments(dir)?;
+    if segments.is_empty() {
+        return Err(StorageError::Io(format!(
+            "no journal segments in {}",
+            dir.display()
+        )));
+    }
+    let mut violations: Vec<String> = Vec::new();
+    // An incomplete segment means a write was interrupted; the
+    // records it held are not in the journal.
+    let rd = std::fs::read_dir(dir).map_err(|e| StorageError::Io(e.to_string()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| StorageError::Io(e.to_string()))?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name.ends_with(".parquet.tmp") {
+                violations.push(format!(
+                    "incomplete segment file {name} present; a journal write was interrupted"
+                ));
+            }
+        }
+    }
+    for (expected, (idx, _)) in segments.iter().enumerate() {
+        if *idx != expected as u64 {
+            violations.push(format!(
+                "segment index {idx} where segment {expected} was expected; \
+                 segments are missing or duplicated"
+            ));
+            break;
+        }
+    }
+    let mut reports = Vec::new();
+    let mut records: Vec<JournalRecord> = Vec::new();
+    let mut session_id: Option<String> = None;
+    let mut expected_seq: i64 = 0;
+    let mut total_rows: u64 = 0;
+    let mut undecodable: u64 = 0;
+    for (_, path) in &segments {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let bytes = std::fs::read(path).map_err(|e| StorageError::Io(e.to_string()))?;
+        let sha256 = crate::direction_manifest::sha256_hex(&bytes);
+        let mut rows: u64 = 0;
+        let file = File::open(path).map_err(|e| StorageError::Io(e.to_string()))?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| StorageError::Parquet(e.to_string()))?
+            .build()
+            .map_err(|e| StorageError::Parquet(e.to_string()))?;
+        for batch in reader {
+            let b = batch.map_err(|e| StorageError::Parquet(e.to_string()))?;
+            let row_base = (total_rows + rows) as usize;
+            let seqs = col_i64(&b, "seq", row_base)?;
+            let sessions = col_str(&b, "session_id", row_base)?;
+            let kinds = col_str(&b, "kind", row_base)?;
+            let times = col_i64(&b, "time_ms", row_base)?;
+            let checksums = col_i64(&b, "checksum", row_base)?;
+            let payloads = col_str(&b, "payload", row_base)?;
+            for i in 0..b.num_rows() {
+                let row = row_base + i;
+                match &session_id {
+                    None => session_id = Some(sessions[i].clone()),
+                    Some(s) if *s != sessions[i] => violations.push(format!(
+                        "row {row}: session id changes mid-journal ({s} then {})",
+                        sessions[i]
+                    )),
+                    _ => {}
+                }
+                if seqs[i] != expected_seq {
+                    violations.push(format!(
+                        "row {row}: expected sequence {expected_seq}, found {}",
+                        seqs[i]
+                    ));
+                }
+                expected_seq = seqs[i].saturating_add(1).max(expected_seq + 1);
+                if record_checksum(&payloads[i]) != checksums[i] as u64 {
+                    violations.push(format!(
+                        "row {row} in {file_name}: payload checksum mismatch"
+                    ));
+                }
+                match serde_json::from_str::<JournalRecord>(&payloads[i]) {
+                    Ok(record) => {
+                        if record.kind_str() != kinds[i] {
+                            violations.push(format!(
+                                "row {row}: kind column {} does not match payload {}",
+                                kinds[i],
+                                record.kind_str()
+                            ));
+                        }
+                        if record.time_ms() != times[i] {
+                            violations.push(format!(
+                                "row {row}: time_ms column {} does not match payload {}",
+                                times[i],
+                                record.time_ms()
+                            ));
+                        }
+                        records.push(record);
+                    }
+                    Err(e) => {
+                        undecodable += 1;
+                        violations.push(format!("row {row}: payload does not decode: {e}"));
+                    }
+                }
+            }
+            rows += b.num_rows() as u64;
+        }
+        total_rows += rows;
+        reports.push(JournalSegmentReport {
+            file_name,
+            sha256,
+            rows,
+            bytes: bytes.len() as u64,
+        });
+    }
+    if undecodable == 0 {
+        violations.extend(validate_journal_records(&records));
+    } else {
+        violations.push(format!(
+            "record-level checks skipped: {undecodable} payloads did not decode"
+        ));
+    }
+    let count = |kind: &str| records.iter().filter(|r| r.kind_str() == kind).count() as u64;
+    Ok(JournalValidation {
+        session_id,
+        segments: reports,
+        records: total_rows,
+        snapshots: count("snapshot"),
+        depth_records: count("depth"),
+        trades: count("trade"),
+        violations,
     })
 }
 
@@ -1036,11 +1409,19 @@ pub fn load_journal_jsonl(path: &Path) -> Result<Vec<JournalRecord>, StorageErro
 /// Rebuild the recorded trades and touch quotes from a journal, folding
 /// the records in sequence order exactly as the recorder committed
 /// them: a snapshot loads the book, an applied depth update emits a
-/// touch quote at the update time, a trade appends a trade. The first
-/// depth update after a snapshot is accepted as the new baseline (see
-/// `OrderBook::apply_diff_baseline`); any later gap, stale update, or
-/// depth before the first snapshot means the journal is corrupt and
-/// fails here instead of producing a silently wrong session.
+/// touch quote at the update time, a trade appends a trade. Journals
+/// written by the current recorder journal the bridging updates a
+/// snapshot merge applied, so the first depth record after a snapshot
+/// straddles it and reconstruction matches the recorded session from
+/// the first quote. For journals written before that fix, whose first
+/// depth record starts past the snapshot, the first update after a
+/// snapshot is still accepted as the new baseline (see
+/// `OrderBook::apply_diff_baseline`) so old captures remain readable;
+/// their reconstructed book is wrong until stale levels are
+/// overwritten, and `validate_journal_records` flags them. Any later
+/// gap, stale update, or depth before the first snapshot means the
+/// journal is corrupt and fails here instead of producing a silently
+/// wrong session.
 pub fn reconstruct_session(
     records: &[JournalRecord],
 ) -> Result<(Vec<Trade>, Vec<Quote>), StorageError> {

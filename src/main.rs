@@ -55,6 +55,16 @@ enum Cmd {
         #[arg(long)]
         journal: String,
     },
+    /// Validate a recorded session journal directory: segment
+    /// SHA-256 hashes and row counts for the capture log, payload
+    /// checksums, sequence contiguity, depth update-id continuity,
+    /// and the snapshot straddle rule for every snapshot. Prints one
+    /// log line per fact and exits non-zero on any violation.
+    ValidateJournal {
+        /// Session journal directory (the journal/ folder a recording
+        /// writes).
+        dir: String,
+    },
     /// Build a versioned evidence manifest for a rebuilt session and
     /// its export: capture interval and chunk edges, endpoints,
     /// software SHA, input hashes, resync and gap accounting,
@@ -172,6 +182,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } => export_session(&dir, &out, buckets, window, bucket_btc)?,
         Cmd::JournalToSession { journal, out } => journal_to_session(&journal, &out)?,
         Cmd::Replay { journal } => replay_journal(&journal)?,
+        Cmd::ValidateJournal { dir } => validate_journal(&dir)?,
         Cmd::Monitor {
             journal,
             fold_models,
@@ -649,6 +660,24 @@ fn replay_journal(journal: &str) -> Result<(), Box<dyn Error>> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// Validate a session journal directory and print the capture-log
+/// report. Any violation is a non-zero exit after the report prints,
+/// so a capture script can gate on the exit code and still keep the
+/// segment hashes and diagnostics.
+fn validate_journal(dir: &str) -> Result<(), Box<dyn Error>> {
+    let report = storage::validate_journal_dir(std::path::Path::new(dir))?;
+    print!("{}", report.render_log());
+    if report.is_valid() {
+        Ok(())
+    } else {
+        Err(format!(
+            "journal validation failed with {} violation(s)",
+            report.violations.len()
+        )
+        .into())
+    }
 }
 
 /// Rebuild a recorded session directory from a journal fixture: replay

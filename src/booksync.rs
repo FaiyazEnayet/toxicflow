@@ -326,7 +326,30 @@ impl BookSync {
         snap: &SnapshotData,
         quotes_out: &mut Vec<TouchQuote>,
     ) -> MergeOutcome {
+        let mut applied_events = Vec::new();
+        self.merge_snapshot_applied(snap, quotes_out, &mut applied_events)
+    }
+
+    /// The snapshot merge, additionally reporting the buffered events
+    /// it applied, in buffer order, via `applied_out`. These are the
+    /// bridging updates between the snapshot and the live stream: a
+    /// caller that journals the session must journal them right after
+    /// the snapshot record, or the journal's first depth update starts
+    /// past the snapshot and the book cannot be reconstructed from
+    /// the journal alone. The first applied event straddles the
+    /// snapshot (`u_first <= last_update_id + 1 <= u_last`); buffered
+    /// events the snapshot already covers, and events the candidate
+    /// book classifies as stale, are not reported because they were
+    /// not applied. On `Refetch` nothing is committed and both output
+    /// buffers are cleared.
+    pub fn merge_snapshot_applied(
+        &mut self,
+        snap: &SnapshotData,
+        quotes_out: &mut Vec<TouchQuote>,
+        applied_out: &mut Vec<DepthEvent>,
+    ) -> MergeOutcome {
         quotes_out.clear();
+        applied_out.clear();
         // The first buffered event not fully covered by the snapshot
         // must continue it: U <= lastUpdateId + 1.
         let first_live = self.buffer.iter().find(|e| e.u_last > snap.last_update_id);
@@ -341,14 +364,14 @@ impl BookSync {
             return MergeOutcome::Refetch; // a crossed snapshot never syncs
         }
         let mut cand_quotes: Vec<TouchQuote> = Vec::new();
-        let mut applied = 0usize;
+        let mut cand_applied: Vec<DepthEvent> = Vec::new();
         for e in &self.buffer {
             if e.u_last <= snap.last_update_id {
                 continue; // stale: fully covered by the snapshot
             }
             match cand.apply_diff(e.u_first, e.u_last, &e.bids, &e.asks) {
                 SyncResult::Applied => {
-                    applied += 1;
+                    cand_applied.push(e.clone());
                     if let Some(t) = cand.touch() {
                         cand_quotes.push((e.event_ms, t));
                     }
@@ -360,17 +383,15 @@ impl BookSync {
         if cand.is_crossed() {
             return MergeOutcome::Refetch; // merged state would be crossed
         }
-        // Commit: book, quotes, and sync state change together.
-        self.last_applied = self
-            .buffer
-            .iter()
-            .rev()
-            .find(|e| e.u_last > snap.last_update_id)
-            .cloned();
+        // Commit: book, quotes, applied events, and sync state change
+        // together.
+        let applied = cand_applied.len();
+        self.last_applied = cand_applied.last().cloned();
         self.book = cand;
         self.buffer.clear();
         self.synced = true;
         *quotes_out = cand_quotes;
+        *applied_out = cand_applied;
         MergeOutcome::Synced { applied }
     }
 
@@ -445,6 +466,41 @@ mod tests {
         assert_eq!(q.len(), 2);
         assert_eq!(s.book().best_bid(), Some((100.0, 6.0)));
         assert!(s.is_synced());
+    }
+
+    #[test]
+    fn merge_reports_the_applied_bridging_events() {
+        let mut s = BookSync::new();
+        // Fully covered by the snapshot: skipped, not applied.
+        s.on_depth(ev(95, 98, &[(100.0, 99.0)], &[]));
+        // Straddles the snapshot edge: the first applied event.
+        s.on_depth(ev(99, 101, &[(100.0, 7.0)], &[]));
+        s.on_depth(ev(102, 103, &[(99.9, 0.0)], &[]));
+        let mut q = Vec::new();
+        let mut applied = Vec::new();
+        assert_eq!(
+            s.merge_snapshot_applied(&snap(), &mut q, &mut applied),
+            MergeOutcome::Synced { applied: 2 }
+        );
+        let ids: Vec<(i64, i64)> = applied.iter().map(|e| (e.u_first, e.u_last)).collect();
+        assert_eq!(ids, vec![(99, 101), (102, 103)]);
+        // The first applied event straddles last_update_id = 100.
+        assert!(applied[0].u_first <= 101 && 101 <= applied[0].u_last);
+    }
+
+    #[test]
+    fn failed_merge_reports_no_applied_events() {
+        let mut s = BookSync::new();
+        s.on_depth(ev(101, 102, &[(100.0, 6.0)], &[]));
+        s.on_depth(ev(104, 104, &[(100.0, 8.0)], &[]));
+        let mut q = Vec::new();
+        let mut applied = vec![ev(1, 1, &[], &[])];
+        assert_eq!(
+            s.merge_snapshot_applied(&snap(), &mut q, &mut applied),
+            MergeOutcome::Refetch
+        );
+        assert!(applied.is_empty());
+        assert!(q.is_empty());
     }
 
     #[test]
