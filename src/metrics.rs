@@ -504,7 +504,11 @@ fn ols_from_sums(n: usize, sx: f64, sy: f64, sxx: f64, sxy: f64, syy: f64) -> Op
 }
 
 /// Per-event OFI contribution, Cont-Kukanov-Stoikov (2014).
-/// First event contributes 0 (no previous quote).
+/// First event contributes 0 (no previous quote). Events are raw
+/// consecutive-quote comparisons, so the first event after a feed
+/// outage spans the gap; `ofi_bars` resets that contribution when
+/// aggregating onto a bar grid, where segment boundaries are
+/// defined.
 pub fn ofi_events(quotes: &[Quote]) -> Vec<f64> {
     let mut out = Vec::with_capacity(quotes.len());
     for (i, q) in quotes.iter().enumerate() {
@@ -601,6 +605,15 @@ impl std::error::Error for BarError {}
 /// used to backfill bars it arrived after, so prefix bars are unaffected
 /// by quotes appended later.
 ///
+/// The first quote after one or more unobserved bars opens a new
+/// segment: its event compares against the last pre-outage quote, so
+/// it would attribute the whole outage liquidity change to the
+/// recovery bar. That contribution is reset to zero, mirroring the
+/// boundary-bar exclusion in `kyle_lambda`; later quotes in the same
+/// bar count normally. Without the reset, the cross-gap event would
+/// enter the first rolling window that gap censoring admits, since
+/// the recovery bar itself counts as observed (issue #120).
+///
 /// Returns `Err` on empty input, a non-positive bar size, an event
 /// slice whose length differs from the quotes, non-monotonic quote
 /// timestamps, or a bar timestamp that would overflow i64.
@@ -629,6 +642,7 @@ pub fn ofi_bars(quotes: &[Quote], events: &[f64], bar_ms: i64) -> Result<Vec<Ofi
     let t0 = quotes[0].time_ms / bar_ms * bar_ms;
     let mut bars: Vec<OfiBar> = Vec::new();
     let mut prev = &quotes[0];
+    let mut prev_idx: Option<usize> = None;
     for (q, e) in quotes.iter().zip(events.iter()) {
         let bar_start = q.time_ms / bar_ms * bar_ms;
         let offset = bar_start
@@ -648,12 +662,20 @@ pub fn ofi_bars(quotes: &[Quote], events: &[f64], bar_ms: i64) -> Result<Vec<Ofi
                 .ok_or(BarError::TimestampOverflow { time_ms: q.time_ms })?;
             bars.push((bar_time, 0.0, prev.mid(), prev.spread(), prev.imbalance()));
         }
+        // Segment reset: an empty bar between the previous quote's
+        // bar and this one means this quote is the first observation
+        // after an outage, and its event spans the gap.
+        let contribution = match prev_idx {
+            Some(p) if idx > p + 1 => 0.0,
+            _ => *e,
+        };
         let row = &mut bars[idx];
-        row.1 += e;
+        row.1 += contribution;
         row.2 = q.mid();
         row.3 = q.spread();
         row.4 = q.imbalance();
         prev = q;
+        prev_idx = Some(idx);
     }
     Ok(bars)
 }
@@ -953,9 +975,10 @@ mod tests {
             assert!(b.1.abs() < 1e-9, "empty bar OFI must be zero");
         }
         assert!((bars[3].2 - 110.0).abs() < 1e-9);
+        assert!(e[1].abs() > 1e-9, "fixture event must be nonzero");
         assert!(
-            (bars[3].1 - e[1]).abs() < 1e-9,
-            "the 30s event belongs to the 30s bar only"
+            bars[3].1.abs() < 1e-9,
+            "the 30s quote opens a new segment, so its cross-gap event is reset"
         );
         assert!(bars[0].1.abs() < 1e-9);
     }
@@ -998,8 +1021,49 @@ mod tests {
             assert!(b.1.abs() < 1e-9);
         }
         assert!((bars[4].2 - 105.0).abs() < 1e-9);
-        assert!((bars[4].1 - e[2]).abs() < 1e-9);
+        assert!(e[2].abs() > 1e-9, "fixture event must be nonzero");
+        assert!(
+            bars[4].1.abs() < 1e-9,
+            "the 40s quote opens a new segment, so its cross-gap event is reset"
+        );
         assert!((bars[1].1 - e[1]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ofi_bars_recovery_segment_resets_cross_gap_event() {
+        // Issue #120: a synthetic outage. Ten observed 10s bars, two
+        // unobserved bars, then a recovery quote whose book differs
+        // sharply from the last pre-outage quote, followed by thirty
+        // observed bars. The recovery bar counts as observed, so the
+        // first 30-bar window gap censoring admits is recovery..+29;
+        // the cross-gap event must not enter it. A second quote in
+        // the recovery bar counts normally.
+        let mut qs: Vec<Quote> = (0..10)
+            .map(|i| q(i * 10_000, 100.0, 5.0, 100.1, 5.0))
+            .collect();
+        // Recovery bar at 120s: bid up and ask up against the
+        // pre-outage quote, a large positive raw event.
+        qs.push(q(120_000, 101.0, 50.0, 101.1, 5.0));
+        // Second quote in the recovery bar: bid size grows by 2.
+        qs.push(q(125_000, 101.0, 52.0, 101.1, 5.0));
+        for i in 13..42 {
+            qs.push(q(i * 10_000, 101.0, 52.0, 101.1, 5.0));
+        }
+        let e = ofi_events(&qs);
+        assert!(e[10] > 40.0, "cross-gap raw event is large: {}", e[10]);
+        let bars = ofi_bars(&qs, &e, 10_000).expect("valid fixture");
+        assert_eq!(bars.len(), 42);
+        assert!(
+            (bars[12].1 - 2.0).abs() < 1e-9,
+            "recovery bar keeps only the within-segment event, got {}",
+            bars[12].1
+        );
+        // First eligible 30-bar window after the gap: bars 12..=41.
+        let window_sum: f64 = bars[12..=41].iter().map(|b| b.1).sum();
+        assert!(
+            (window_sum - 2.0).abs() < 1e-9,
+            "cross-gap OFI leaked into the first eligible window: {window_sum}"
+        );
     }
 
     /// H1 fixture helpers: a deterministic trade stream with
