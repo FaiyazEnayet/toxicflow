@@ -369,6 +369,9 @@ pub fn score_prefix_live_vs_replay(
 /// `min_bar`, so every chosen prefix yields dataset rows. Bar
 /// indices are measured from the first depth update's time.
 fn prefix_ends(records: &[JournalRecord], count: usize, min_bar: usize, bar_ms: i64) -> Vec<usize> {
+    if bar_ms <= 0 {
+        return Vec::new();
+    }
     let t0 = records.iter().find_map(|r| match r {
         JournalRecord::Depth { time_ms, .. } => Some(*time_ms),
         _ => None,
@@ -714,6 +717,14 @@ mod tests {
         // Releasing again over the same rows releases nothing twice.
         let fresh = book.matured_up_to(&rows[..12]);
         assert!(fresh.is_empty(), "a label was released twice");
+    }
+
+    #[test]
+    fn prefix_ends_rejects_non_positive_bar_ms_without_panicking() {
+        let records = synth_journal(10, false, None);
+        assert!(prefix_ends(&records, 100, 0, 0).is_empty());
+        assert!(prefix_ends(&records, 100, 0, -1000).is_empty());
+        assert!(!prefix_ends(&records, 100, 0, 10_000).is_empty());
     }
 
     #[test]
