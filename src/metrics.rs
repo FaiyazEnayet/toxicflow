@@ -82,7 +82,7 @@ pub struct Bucket {
 /// entirely. Unordered input is still sorted exactly as before, so
 /// the output is identical either way.
 pub fn volume_buckets_sized(trades: &[Trade], bucket_vol: f64) -> Vec<Bucket> {
-    if trades.is_empty() || bucket_vol <= 0.0 {
+    if trades.is_empty() || !bucket_vol.is_finite() || bucket_vol <= 0.0 {
         return Vec::new();
     }
     if trades.windows(2).all(|w| w[0].time_ms <= w[1].time_ms) {
@@ -793,6 +793,18 @@ mod tests {
         let v = vpin(&b, 50);
         assert_eq!(v.len(), 10);
         assert!((v[0].1 - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn volume_buckets_sized_rejects_non_finite_bucket_vol() {
+        let trades = one_sided(100);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert!(
+                volume_buckets_sized(&trades, bad).is_empty(),
+                "bucket_vol {bad} must yield no buckets"
+            );
+        }
+        assert!(!volume_buckets_sized(&trades, 10.0).is_empty());
     }
 
     #[test]

@@ -10,6 +10,58 @@ use toxicflow::metrics::{
 use toxicflow::robustness::{kyle_lambda_robust, lambda_tail_summary};
 use toxicflow::{evidence, online, predict, recorder, replay, speed, storage, strategy};
 
+/// Parse a strictly positive, finite float. The plain f64 parser
+/// accepts `nan` and `inf`, and the `--flag=value` form accepts
+/// negatives, so every numeric flag validates its range here, at
+/// parse time, before any network, file, or journal work starts.
+fn parse_positive_finite_f64(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| format!("'{s}' is not a number"))?;
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err(format!("must be a positive finite number, got '{s}'"))
+    }
+}
+
+/// Parse a non-negative, finite float. Zero stays allowed: a zero
+/// drift margin is a strict threshold, not an invalid one.
+fn parse_non_negative_finite_f64(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| format!("'{s}' is not a number"))?;
+    if v.is_finite() && v >= 0.0 {
+        Ok(v)
+    } else {
+        Err(format!("must be a non-negative finite number, got '{s}'"))
+    }
+}
+
+/// Parse a count of at least one. Zero buckets or a zero window
+/// would otherwise produce an empty or silently clamped result
+/// that still claims the requested parameter.
+fn parse_positive_usize(s: &str) -> Result<usize, String> {
+    let v: usize = s
+        .parse()
+        .map_err(|_| format!("'{s}' is not a whole number"))?;
+    if v >= 1 {
+        Ok(v)
+    } else {
+        Err(format!("must be at least 1, got '{s}'"))
+    }
+}
+
+/// Parse a bar width of at least one millisecond. A zero or
+/// negative width would otherwise divide by zero or build a
+/// nonsense bar grid.
+fn parse_positive_i64(s: &str) -> Result<i64, String> {
+    let v: i64 = s
+        .parse()
+        .map_err(|_| format!("'{s}' is not a whole number"))?;
+    if v >= 1 {
+        Ok(v)
+    } else {
+        Err(format!("must be at least 1, got '{s}'"))
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "toxicflow", about = "Order-flow toxicity on free crypto data")]
 struct Cli {
@@ -23,7 +75,7 @@ enum Cmd {
     Record {
         #[arg(long, default_value = "BTCUSDT")]
         symbol: String,
-        #[arg(long, default_value_t = 15.0)]
+        #[arg(long, default_value_t = 15.0, value_parser = parse_positive_finite_f64)]
         minutes: f64,
         #[arg(long, default_value = "data/session")]
         out: String,
@@ -31,14 +83,14 @@ enum Cmd {
     /// Analyze a recorded session: toxicity metrics, prediction, MM demo.
     Analyze {
         dir: String,
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, default_value_t = 50, value_parser = parse_positive_usize)]
         buckets: usize,
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, value_parser = parse_positive_usize)]
         window: usize,
         /// Absolute bucket volume in base units (overrides --buckets).
         /// The literature calibrates V to ~1/50 of daily volume; on short
         /// sessions the default 50-bucket split makes small, noisy buckets.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_positive_finite_f64)]
         bucket_btc: Option<f64>,
     },
     /// Rebuild a session directory (trades and quotes) from a journal
@@ -124,10 +176,10 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         fold: usize,
         /// Bar width in milliseconds.
-        #[arg(long, default_value_t = 10_000)]
+        #[arg(long, default_value_t = 10_000, value_parser = parse_positive_i64)]
         bar_ms: i64,
         /// Brier margin above the offline baseline that counts as drift.
-        #[arg(long, default_value_t = 0.05)]
+        #[arg(long, default_value_t = 0.05, value_parser = parse_non_negative_finite_f64)]
         drift_margin: f64,
     },
     /// Terminal dashboard: rolling VPIN and book imbalance, live.
@@ -141,12 +193,12 @@ enum Cmd {
         dir: String,
         #[arg(long, default_value = "runs/dashboard_data")]
         out: String,
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, default_value_t = 50, value_parser = parse_positive_usize)]
         buckets: usize,
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, value_parser = parse_positive_usize)]
         window: usize,
         /// Absolute bucket volume in base units (overrides --buckets).
-        #[arg(long)]
+        #[arg(long, value_parser = parse_positive_finite_f64)]
         bucket_btc: Option<f64>,
     },
 }
@@ -1455,5 +1507,79 @@ mod tests {
         assert_eq!(percentile(xs.clone(), 1.0), 5.0);
         assert_eq!(percentile(xs.clone(), 1.5), 5.0);
         assert_eq!(percentile(xs.clone(), -0.5), 1.0);
+    }
+
+    fn try_cli(args: &[&str]) -> Result<Cli, clap::Error> {
+        let mut argv = vec!["toxicflow"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv)
+    }
+
+    #[test]
+    fn record_minutes_must_be_positive_and_finite() {
+        for bad in [
+            "--minutes=-5",
+            "--minutes=nan",
+            "--minutes=inf",
+            "--minutes=-inf",
+            "--minutes=0",
+        ] {
+            assert!(
+                try_cli(&["record", bad]).is_err(),
+                "record {bad} must be rejected at parse time"
+            );
+        }
+        assert!(try_cli(&["record", "--minutes=15"]).is_ok());
+        assert!(try_cli(&["record"]).is_ok(), "defaults must parse");
+    }
+
+    #[test]
+    fn analyze_export_bucket_params_must_be_positive() {
+        for cmd in ["analyze", "export"] {
+            for bad in [
+                "--bucket-btc=nan",
+                "--bucket-btc=inf",
+                "--bucket-btc=-1",
+                "--bucket-btc=0",
+                "--buckets=0",
+                "--window=0",
+            ] {
+                assert!(
+                    try_cli(&[cmd, "session", bad]).is_err(),
+                    "{cmd} {bad} must be rejected at parse time"
+                );
+            }
+            assert!(
+                try_cli(&[cmd, "session"]).is_ok(),
+                "{cmd} defaults must parse"
+            );
+            assert!(try_cli(&[cmd, "session", "--bucket-btc=1.5"]).is_ok());
+        }
+    }
+
+    #[test]
+    fn monitor_params_must_be_in_range() {
+        let base = ["monitor", "--journal=j.jsonl", "--fold-models=m.json"];
+        for bad in [
+            "--bar-ms=0",
+            "--bar-ms=-1000",
+            "--drift-margin=nan",
+            "--drift-margin=inf",
+            "--drift-margin=-0.1",
+        ] {
+            let mut args = base.to_vec();
+            args.push(bad);
+            assert!(
+                try_cli(&args).is_err(),
+                "monitor {bad} must be rejected at parse time"
+            );
+        }
+        assert!(try_cli(&base).is_ok(), "monitor defaults must parse");
+        let mut zero_margin = base.to_vec();
+        zero_margin.push("--drift-margin=0");
+        assert!(
+            try_cli(&zero_margin).is_ok(),
+            "a zero drift margin is a strict threshold and must parse"
+        );
     }
 }
