@@ -577,7 +577,8 @@ pub struct BookValidity {
 pub enum SyncResult {
     /// Book updated normally.
     Applied,
-    /// Event was older than the book; ignored.
+    /// Event range was fully consumed by the book (its last id is
+    /// at or behind the book's last id); ignored.
     Stale,
     /// Events were missed; caller must resync from a fresh snapshot.
     Gap,
@@ -769,9 +770,12 @@ impl OrderBook {
 
     /// Sequence check shared by the `f64` and tick diff paths:
     /// `Some(Stale)` or `Some(Gap)` (counters updated) when the event
-    /// does not continue the stream, `None` when it applies.
+    /// does not continue the stream, `None` when it applies. A range
+    /// ending at or behind `last_id` is fully consumed and stale:
+    /// it carries no new ids, so its levels never overwrite the
+    /// committed book.
     fn check_ids(&mut self, u_first: i64, u_last: i64) -> Option<SyncResult> {
-        if u_last < self.last_id {
+        if u_last <= self.last_id {
             self.stale_seen += 1;
             return Some(SyncResult::Stale);
         }
@@ -1256,9 +1260,10 @@ impl PriceLadder {
 
     /// Sequence check: `Some(Stale)` or `Some(Gap)` (counters
     /// updated) when the event does not continue the stream, `None`
-    /// when it applies. Same rule as `OrderBook`.
+    /// when it applies. Same rule as `OrderBook`: a range ending at
+    /// or behind `last_id` is fully consumed and stale.
     fn check_ids(&mut self, u_first: i64, u_last: i64) -> Option<SyncResult> {
-        if u_last < self.last_id {
+        if u_last <= self.last_id {
             self.stale_seen += 1;
             return Some(SyncResult::Stale);
         }
@@ -1472,11 +1477,11 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_redelivery_is_idempotent() {
+    fn overlapping_redelivery_is_stale() {
         let mut b = book();
-        // same range re-applied: state must not change
+        // fully consumed range: stale, state must not change
         let r = b.apply_diff(9, 10, &[(100.0, 5.0)], &[(100.1, 4.0)]);
-        assert_eq!(r, SyncResult::Applied);
+        assert_eq!(r, SyncResult::Stale);
         assert_eq!(b.last_id, 10);
         assert_eq!(b.best_bid(), Some((100.0, 5.0)));
         assert_eq!(b.best_ask(), Some((100.1, 4.0)));
@@ -1493,10 +1498,11 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_update_id_applies_idempotently() {
+    fn duplicate_update_id_is_stale() {
         let mut b = book();
+        // range ending exactly at last_id carries no new ids
         let r = b.apply_diff(10, 10, &[(100.0, 5.0)], &[]);
-        assert_eq!(r, SyncResult::Applied);
+        assert_eq!(r, SyncResult::Stale);
         assert_eq!(b.last_id, 10);
         assert_eq!(b.best_bid(), Some((100.0, 5.0)));
     }
@@ -1513,7 +1519,7 @@ mod tests {
     #[test]
     fn fully_stale_range_ignored() {
         let mut b = book();
-        // u < last_id: entirely in the past
+        // u <= last_id: entirely consumed by the book
         let r = b.apply_diff(7, 9, &[(100.0, 1.0)], &[(100.1, 1.0)]);
         assert_eq!(r, SyncResult::Stale);
         assert_eq!(b.best_bid(), Some((100.0, 5.0)));

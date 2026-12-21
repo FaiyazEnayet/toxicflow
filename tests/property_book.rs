@@ -141,7 +141,7 @@ enum TickOp {
 
 /// A seeded trace of snapshot and diff operations. The generator
 /// simulates only the id state machine (applies iff
-/// `u_first <= last_id + 1` and `u_last >= last_id`, else stale or
+/// `u_first <= last_id + 1` and `u_last > last_id`, else stale or
 /// gap) so it can keep emitting meaningful continuations after a
 /// fault; it never simulates levels.
 fn gen_tick_trace(seed: u64, n_ops: usize) -> Vec<TickOp> {

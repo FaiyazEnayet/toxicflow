@@ -244,7 +244,7 @@ fn replay_clean_stream_converges_exactly() {
 }
 
 #[test]
-fn replay_duplicate_events_are_idempotent() {
+fn replay_duplicate_events_are_stale() {
     let s = generate_stream(8, 3_000);
     let mut book = synced_book(&s);
     let mut truth = synced_truth(&s);
@@ -255,12 +255,13 @@ fn replay_duplicate_events_are_idempotent() {
             book.apply_diff(e.u_first, e.u_last, &e.bids, &e.asks),
             SyncResult::Applied
         );
-        // immediate redelivery: same content, must not change state
+        // immediate redelivery: fully consumed range, stale at the
+        // book layer, must not change state
         if rng.below(5) == 0 {
             let before = book.bid_levels();
             assert_eq!(
                 book.apply_diff(e.u_first, e.u_last, &e.bids, &e.asks),
-                SyncResult::Applied
+                SyncResult::Stale
             );
             assert_eq!(book.bid_levels(), before);
         }
@@ -422,10 +423,10 @@ fn replay_adversarial_mix_converges() {
             SyncResult::Applied
         );
         if roll < 25 {
-            // duplicate redelivery: idempotent
+            // duplicate redelivery: fully consumed, stale
             assert_eq!(
                 book.apply_diff(e.u_first, e.u_last, &e.bids, &e.asks),
-                SyncResult::Applied
+                SyncResult::Stale
             );
         } else if roll < 35 && i > 5 {
             // stale redelivery from well in the past
