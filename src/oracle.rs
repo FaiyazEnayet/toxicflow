@@ -409,9 +409,11 @@ impl OracleBook {
         self.last_id = last_id;
     }
 
-    /// Sequence check shared by the `f64` and tick diff paths.
+    /// Sequence check shared by the `f64` and tick diff paths. A
+    /// range ending at or behind `last_id` is fully consumed and
+    /// stale, matching the production book.
     fn check_ids(&mut self, u_first: i64, u_last: i64) -> Option<SyncResult> {
-        if u_last < self.last_id {
+        if u_last <= self.last_id {
             self.stale_seen += 1;
             return Some(SyncResult::Stale);
         }
