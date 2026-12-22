@@ -371,41 +371,8 @@ impl Session {
         }
     }
 
-    /// Parse one aggTrade message strictly. The price and quantity
-    /// arrive as decimal strings and must parse to finite numbers
-    /// with a positive price and a positive quantity; anything else
-    /// is an error, never a zero. (The previous implementation
-    /// substituted 0.0 for an unparsable price or quantity, so a
-    /// malformed trade was recorded as a zero-price trade.)
     fn parse_trade(data: &serde_json::Value) -> Result<Trade, String> {
-        let price_s = data["p"]
-            .as_str()
-            .ok_or_else(|| "trade price is not a string".to_string())?;
-        let qty_s = data["q"]
-            .as_str()
-            .ok_or_else(|| "trade quantity is not a string".to_string())?;
-        let price: f64 = price_s
-            .parse()
-            .map_err(|_| format!("invalid trade price {price_s:?}"))?;
-        let qty: f64 = qty_s
-            .parse()
-            .map_err(|_| format!("invalid trade quantity {qty_s:?}"))?;
-        if !price.is_finite() || price <= 0.0 {
-            return Err(format!(
-                "trade price {price_s:?} is not finite and positive"
-            ));
-        }
-        if !qty.is_finite() || qty <= 0.0 {
-            return Err(format!(
-                "trade quantity {qty_s:?} is not finite and positive"
-            ));
-        }
-        Ok(Trade {
-            time_ms: data["T"].as_i64().unwrap_or(0),
-            price,
-            qty,
-            is_buyer_maker: data["m"].as_bool().unwrap_or(false),
-        })
+        parse_agg_trade(data)
     }
 
     fn on_trade(&mut self, data: &serde_json::Value) {
@@ -426,6 +393,58 @@ impl Session {
             }
         }
     }
+}
+
+/// Parse one aggTrade message strictly, shared by the recorder and
+/// the live dashboard so both read the wire the same way. Every
+/// field the trade carries is required: the price and quantity
+/// arrive as decimal strings and must parse to finite numbers with
+/// a positive price and a positive quantity, the trade time `T`
+/// must be a non-negative integer, and the buyer-maker flag `m`
+/// must be a boolean. Anything else is an error, never a default:
+/// a missing `T` defaulted to the epoch and a missing `m` defaulted
+/// to buyer-initiated, which stamps the trade at time zero and
+/// flips its signed flow. (An earlier implementation also
+/// substituted 0.0 for an unparsable price or quantity, so a
+/// malformed trade was recorded as a zero-price trade.)
+pub fn parse_agg_trade(data: &serde_json::Value) -> Result<Trade, String> {
+    let time_ms = data["T"]
+        .as_i64()
+        .ok_or_else(|| "missing or non-integer trade time T".to_string())?;
+    if time_ms < 0 {
+        return Err(format!("trade time T = {time_ms} is negative"));
+    }
+    let is_buyer_maker = data["m"]
+        .as_bool()
+        .ok_or_else(|| "missing or non-boolean buyer-maker flag m".to_string())?;
+    let price_s = data["p"]
+        .as_str()
+        .ok_or_else(|| "trade price is not a string".to_string())?;
+    let qty_s = data["q"]
+        .as_str()
+        .ok_or_else(|| "trade quantity is not a string".to_string())?;
+    let price: f64 = price_s
+        .parse()
+        .map_err(|_| format!("invalid trade price {price_s:?}"))?;
+    let qty: f64 = qty_s
+        .parse()
+        .map_err(|_| format!("invalid trade quantity {qty_s:?}"))?;
+    if !price.is_finite() || price <= 0.0 {
+        return Err(format!(
+            "trade price {price_s:?} is not finite and positive"
+        ));
+    }
+    if !qty.is_finite() || qty <= 0.0 {
+        return Err(format!(
+            "trade quantity {qty_s:?} is not finite and positive"
+        ));
+    }
+    Ok(Trade {
+        time_ms,
+        price,
+        qty,
+        is_buyer_maker,
+    })
 }
 
 /// Record `minutes` minutes of market data into `out_dir`.

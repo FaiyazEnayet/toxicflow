@@ -1249,12 +1249,20 @@ async fn live_dashboard(symbol: &str) -> Result<(), Box<dyn Error>> {
                 };
                 let d = &v["data"];
                 match d["e"].as_str() {
-                    Some("aggTrade") => trades.push(Trade {
-                        time_ms: d["T"].as_i64().unwrap_or(0),
-                        price: d["p"].as_str().unwrap_or("0").parse().unwrap_or(0.0),
-                        qty: d["q"].as_str().unwrap_or("0").parse().unwrap_or(0.0),
-                        is_buyer_maker: d["m"].as_bool().unwrap_or(false),
-                    }),
+                    // The recorder's strict parser, not a loose
+                    // local one: a malformed trade is dropped with
+                    // a diagnostic instead of entering the VPIN
+                    // estimator as a zero, an epoch timestamp, a
+                    // guessed aggressor side, or a non-finite
+                    // quantity the bucket splitter cannot drain.
+                    Some("aggTrade") => {
+                        match toxicflow::recorder::parse_agg_trade(d) {
+                            Ok(t) => trades.push(t),
+                            Err(e) => {
+                                eprintln!("live: dropping invalid aggTrade: {e}");
+                            }
+                        }
+                    }
                     Some("depthUpdate") => {
                         match DepthEvent::from_json(d) {
                             Ok(ev) => {
