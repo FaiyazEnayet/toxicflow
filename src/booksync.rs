@@ -153,10 +153,11 @@ impl DepthEvent {
                 "update id range [{u_first}, {u_last}] is out of order"
             ));
         }
-        let event_ms = v["E"].as_i64().unwrap_or(0);
-        if event_ms < 0 {
-            return Err(format!("event time {event_ms} is negative"));
-        }
+        // The event time is required, like the update ids: a missing
+        // or non-integer `E` must not default to the epoch, which
+        // would stamp the quote it produces at time zero and break
+        // the recorded session's monotonic timestamps.
+        let event_ms = checked_id(v, "E")?;
         Ok(Self {
             event_ms,
             u_first,
