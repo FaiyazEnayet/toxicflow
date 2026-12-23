@@ -171,7 +171,7 @@ fn production_and_oracle_agree_across_the_boundary() {
 }
 
 #[test]
-fn booksync_exact_redelivery_still_applied_and_conflict_resyncs() {
+fn booksync_exact_redelivery_is_duplicate_and_conflict_resyncs() {
     let snap = SnapshotData::from_pairs(
         10,
         &[("100.0".to_string(), "5.0".to_string())],
@@ -195,9 +195,10 @@ fn booksync_exact_redelivery_still_applied_and_conflict_resyncs() {
     );
     assert_eq!(sync.book().best_bid(), Some((100.0, 6.0)));
 
-    // Exact redelivery of the last applied event stays Applied
-    // through the sync layer's idempotence guard, state unchanged.
-    assert_eq!(sync.on_depth(ev(11, 11, 6.0)), DepthOutcome::Applied);
+    // Exact redelivery of the last applied event reports Duplicate
+    // through the sync layer's idempotence guard, state unchanged,
+    // so callers do not journal or quote it a second time.
+    assert_eq!(sync.on_depth(ev(11, 11, 6.0)), DepthOutcome::Duplicate);
     assert_eq!(sync.book().best_bid(), Some((100.0, 6.0)));
     assert!(sync.is_synced());
 

@@ -685,7 +685,7 @@ impl OracleSync {
         if let Some(last) = &self.last_applied {
             if ev.u_first == last.u_first && ev.u_last == last.u_last {
                 if ev.bids == last.bids && ev.asks == last.asks {
-                    return DepthOutcome::Applied;
+                    return DepthOutcome::Duplicate;
                 }
                 return self.gap(ev, "conflicting content for an applied update id range");
             }
