@@ -389,7 +389,7 @@ fn replay(stream: &CleanStream, delivered: &[DepthEvent]) -> Vec<Observation> {
             );
         }
         let (integrity, touch) = match sync.on_depth(ev.clone()) {
-            DepthOutcome::Applied | DepthOutcome::Stale => {
+            DepthOutcome::Applied | DepthOutcome::Duplicate | DepthOutcome::Stale => {
                 if sync.book().is_crossed() {
                     (
                         IntegrityState::Invalid {

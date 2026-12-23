@@ -650,11 +650,12 @@ fn stage3_toxicflow_2_out_of_order_duplicate_and_conflicting_ids() {
     );
     assert!(sync.is_synced());
 
-    // duplicate redelivery of the just-applied event: idempotent
+    // duplicate redelivery of the just-applied event: idempotent,
+    // and reported as Duplicate so callers do not quote it again
     let before = sync.book().bid_levels();
     assert_eq!(
         sync.on_depth(ev(101, 102, &[(100.0, 6.0)], &[])),
-        DepthOutcome::Applied
+        DepthOutcome::Duplicate
     );
     assert_eq!(sync.book().bid_levels(), before);
 

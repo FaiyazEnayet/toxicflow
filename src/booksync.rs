@@ -209,6 +209,15 @@ pub type TouchQuote = (i64, (f64, f64, f64, f64));
 pub enum DepthOutcome {
     /// Applied to the synced book.
     Applied,
+    /// Exact redelivery of the most recently applied event: the
+    /// book already reflects it, so nothing changed. Callers must
+    /// not journal or quote it again; reporting it as `Applied`
+    /// made every redelivery append a duplicate journal depth
+    /// record and a duplicate recorded quote at the same timestamp,
+    /// while journal replay classified the duplicate as stale and
+    /// emitted no second quote, so the live session and its journal
+    /// disagreed.
+    Duplicate,
     /// Older than the book; ignored.
     Stale,
     /// Held in the buffer while (re)syncing.
@@ -294,7 +303,7 @@ impl BookSync {
         if let Some(last) = &self.last_applied {
             if ev.u_first == last.u_first && ev.u_last == last.u_last {
                 if ev.bids == last.bids && ev.asks == last.asks {
-                    return DepthOutcome::Applied;
+                    return DepthOutcome::Duplicate;
                 }
                 return self.gap(ev, "conflicting content for an applied update id range");
             }
