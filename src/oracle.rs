@@ -736,6 +736,13 @@ impl OracleSync {
             }
             match cand.apply_diff(e.u_first, e.u_last, &e.bids, &e.asks) {
                 SyncResult::Applied => {
+                    // Per-event crossed check, as in the live path:
+                    // a sequence that crosses midway and uncrosses
+                    // by the last event must not commit or emit the
+                    // crossed touch as a quote.
+                    if cand.is_crossed() {
+                        return MergeOutcome::Refetch;
+                    }
                     applied += 1;
                     if let Some(t) = cand.touch() {
                         cand_quotes.push((e.event_ms, t));
@@ -744,9 +751,6 @@ impl OracleSync {
                 SyncResult::Stale => {}
                 SyncResult::Gap => return MergeOutcome::Refetch,
             }
-        }
-        if cand.is_crossed() {
-            return MergeOutcome::Refetch; // merged state would be crossed
         }
         self.last_applied = self
             .buffer

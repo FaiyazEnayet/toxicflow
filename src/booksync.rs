@@ -9,7 +9,7 @@
 //! This module is the single implementation:
 //!
 //! - Wire values enter as typed [`DepthEvent`] / [`SnapshotData`] values, validated at parse time (finite prices > 0, quantities >= 0, update ids in range). Invalid input is rejected with a diagnostic; it is never applied as zeros.
-//! - Snapshot merges are transactional. The snapshot and the buffered diffs are applied to a candidate book with a candidate quote buffer; both commit only after every buffered event applies cleanly and the result is not crossed. A failed merge leaves the committed book and the emitted quotes untouched and keeps the buffered events for the next attempt.
+//! - Snapshot merges are transactional. The snapshot and the buffered diffs are applied to a candidate book with a candidate quote buffer; both commit only after every buffered event applies cleanly and no intermediate state is crossed, the same per-event rule the live path applies. A failed merge leaves the committed book and the emitted quotes untouched and keeps the buffered events for the next attempt.
 //! - A diff that would cross the synced book is treated as a gap: nothing commits, the machine drops back to syncing, and the event is kept as the head of the resync buffer.
 //! - The buffer is bounded, and every gap or overflow is recorded as an explicit diagnostic instead of failing silently.
 
@@ -372,6 +372,19 @@ impl BookSync {
             }
             match cand.apply_diff(e.u_first, e.u_last, &e.bids, &e.asks) {
                 SyncResult::Applied => {
+                    // The live path refuses a diff that crosses the
+                    // book; the merge applies the same rule per
+                    // buffered event. Checking only the final state
+                    // would commit a sequence that crossed midway
+                    // and uncrossed by the last event, emitting the
+                    // crossed touch as a recorded quote, and the
+                    // session reader rejects crossed quotes, so one
+                    // such quote would make the whole session
+                    // unreadable. A fresher snapshot that covers the
+                    // crossing sequence merges cleanly instead.
+                    if cand.is_crossed() {
+                        return MergeOutcome::Refetch;
+                    }
                     cand_applied.push(e.clone());
                     if let Some(t) = cand.touch() {
                         cand_quotes.push((e.event_ms, t));
@@ -380,9 +393,6 @@ impl BookSync {
                 SyncResult::Stale => {}
                 SyncResult::Gap => return MergeOutcome::Refetch,
             }
-        }
-        if cand.is_crossed() {
-            return MergeOutcome::Refetch; // merged state would be crossed
         }
         // Commit: book, quotes, applied events, and sync state change
         // together.
