@@ -6,13 +6,22 @@
 //! `Proxy-Authorization` header only when the URL carries credentials.
 //! A malformed proxy URL is a configuration error: it fails fast with an
 //! actionable message instead of being retried until a deadline.
+//!
+//! A proxy may forward the destination's first bytes in the same TCP
+//! segment as its CONNECT response. Those bytes are the start of the
+//! tunnel (for TLS, the ServerHello), so the stream handed to the TLS
+//! handshake carries any bytes read past the response header in a
+//! [`PrefixedStream`] instead of discarding them.
 
 use std::error::Error;
 use std::fmt;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 /// How outbound TCP connections are established.
@@ -125,14 +134,143 @@ impl ProxyConfig {
     }
 }
 
+/// A stream that replays `prefix` bytes before reading from the inner
+/// stream. The CONNECT handshake reads the proxy response header from
+/// the socket, and a single read can return header and tunnel bytes
+/// together; the tunnel bytes become the prefix, so the next reader
+/// (the TLS handshake) sees the tunnel from its first byte. Writes go
+/// straight to the inner stream.
+#[derive(Debug)]
+pub struct PrefixedStream<S> {
+    prefix: Vec<u8>,
+    prefix_pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    /// Wrap `inner`, serving `prefix` first on reads.
+    pub fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix,
+            prefix_pos: 0,
+            inner,
+        }
+    }
+
+    /// Prefix bytes not yet consumed by a reader.
+    pub fn buffered_len(&self) -> usize {
+        self.prefix.len() - self.prefix_pos
+    }
+
+    /// The wrapped stream. Any unconsumed prefix bytes are dropped,
+    /// so callers that need them read them first.
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.prefix_pos < self.prefix.len() {
+            let available = &self.prefix[self.prefix_pos..];
+            let n = available.len().min(buf.remaining());
+            buf.put_slice(&available[..n]);
+            self.prefix_pos += n;
+            if self.prefix_pos == self.prefix.len() {
+                // Release the header buffer once it is drained.
+                self.prefix = Vec::new();
+                self.prefix_pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+}
+
+/// Locate the end of a CONNECT response header in `head`. Returns the
+/// status code and the offset of the first tunnel byte when the full
+/// header is present, or `None` while more header bytes are needed.
+/// Both CRLF and bare LF header terminators are accepted.
+fn connect_response(head: &[u8]) -> Option<(u16, usize)> {
+    let crlf = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, i + 4));
+    let lf = head
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|i| (i, i + 2));
+    let (header_end, tunnel_start) = match (crlf, lf) {
+        (Some(c), Some(l)) => {
+            if c.0 <= l.0 {
+                c
+            } else {
+                l
+            }
+        }
+        (Some(c), None) => c,
+        (None, Some(l)) => l,
+        (None, None) => return None,
+    };
+    let status_line = String::from_utf8_lossy(&head[..header_end]);
+    let mut parts = status_line.lines().next().unwrap_or("").split_whitespace();
+    let version = parts.next().unwrap_or("");
+    let code: u16 = parts.next().and_then(|c| c.parse().ok()).unwrap_or(0);
+    if !version.starts_with("HTTP/1.") || code == 0 {
+        // A complete but unparseable header is a refusal, reported
+        // with its status line by the caller.
+        return Some((0, tunnel_start));
+    }
+    Some((code, tunnel_start))
+}
+
 /// TCP stream to `host:port`, directly or via an HTTP CONNECT proxy.
+/// Any tunnel bytes that arrived with the CONNECT response are kept
+/// as the returned stream's prefix.
 async fn tcp_stream(
     host: &str,
     port: u16,
     proxy: &ProxyConfig,
-) -> Result<TcpStream, Box<dyn Error>> {
+) -> Result<PrefixedStream<TcpStream>, Box<dyn Error>> {
     match proxy {
-        ProxyConfig::Direct => Ok(TcpStream::connect((host, port)).await?),
+        ProxyConfig::Direct => Ok(PrefixedStream::new(
+            Vec::new(),
+            TcpStream::connect((host, port)).await?,
+        )),
         ProxyConfig::Http {
             host: phost,
             port: pport,
@@ -151,28 +289,34 @@ async fn tcp_stream(
             stream.write_all(req.as_bytes()).await?;
             let mut buf = vec![0u8; 4096];
             let mut head = Vec::new();
-            loop {
+            let (code, tunnel_start) = loop {
                 let n = stream.read(&mut buf).await?;
                 if n == 0 {
                     return Err("proxy closed the CONNECT tunnel".into());
                 }
                 head.extend_from_slice(&buf[..n]);
-                if head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
+                if let Some(parsed) = connect_response(&head) {
+                    break parsed;
                 }
                 if head.len() > 8192 {
                     return Err("proxy CONNECT response too large".into());
                 }
+            };
+            if tunnel_start > 8192 {
+                return Err("proxy CONNECT response too large".into());
             }
-            let status = String::from_utf8_lossy(&head);
-            if !status.starts_with("HTTP/1.1 200") && !status.starts_with("HTTP/1.0 200") {
+            // Any 2xx status establishes the tunnel (RFC 9110); the
+            // previous check accepted only exactly 200.
+            if !(200..300).contains(&code) {
+                let status = String::from_utf8_lossy(&head);
                 return Err(format!(
                     "proxy refused CONNECT to {host}:{port}: {}",
                     status.lines().next().unwrap_or("")
                 )
                 .into());
             }
-            Ok(stream)
+            let leftover = head.split_off(tunnel_start);
+            Ok(PrefixedStream::new(leftover, stream))
         }
     }
 }
@@ -182,7 +326,7 @@ async fn tcp_stream(
 /// here instead of somewhere downstream.
 pub async fn tls_stream(
     host: &str,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Box<dyn Error>> {
+) -> Result<tokio_rustls::client::TlsStream<PrefixedStream<TcpStream>>, Box<dyn Error>> {
     let proxy = ProxyConfig::from_env().map_err(|e| Box::new(e) as Box<dyn Error>)?;
     let tcp = tcp_stream(host, 443, &proxy).await?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -353,6 +497,93 @@ mod tests {
             !req.contains("Proxy-Authorization"),
             "no auth header without credentials: {req}"
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_tunnel_preserves_bytes_coalesced_with_connect_response() {
+        // A proxy may forward the destination's first bytes (the TLS
+        // ServerHello) in the same TCP segment as its CONNECT
+        // response. Those bytes belong to the tunnel, not the header:
+        // dropping them corrupts the TLS handshake that follows.
+        let payload = b"first-tunnel-bytes";
+        let (port, _) = fake_proxy(
+            "HTTP/1.1 200 Connection Established\r\nProxy-Agent: test\r\n\r\nfirst-tunnel-bytes",
+        )
+        .await;
+        let proxy = ProxyConfig::Http {
+            host: "127.0.0.1".to_string(),
+            port,
+            auth: None,
+        };
+        let mut stream = tcp_stream("example.com", 443, &proxy)
+            .await
+            .expect("tunnel");
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.read_exact(&mut got),
+        )
+        .await
+        .expect("coalesced tunnel bytes must not be discarded")
+        .expect("read coalesced tunnel bytes");
+        assert_eq!(&got, payload);
+    }
+
+    #[tokio::test]
+    async fn proxy_tunnel_accepts_any_2xx_and_split_response() {
+        // The header arrives in pieces and the tunnel bytes after it;
+        // a 201 status establishes the tunnel just as 200 does.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 201 Created\r\n").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            sock.write_all(b"\r\nsplit-tunnel-bytes").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        });
+        let proxy = ProxyConfig::Http {
+            host: "127.0.0.1".to_string(),
+            port,
+            auth: None,
+        };
+        let mut stream = tcp_stream("example.com", 443, &proxy)
+            .await
+            .expect("201 establishes the tunnel");
+        let mut got = vec![0u8; 18];
+        stream.read_exact(&mut got).await.expect("tunnel bytes");
+        assert_eq!(&got, b"split-tunnel-bytes");
+    }
+
+    #[tokio::test]
+    async fn prefixed_stream_drains_prefix_then_inner_and_writes_through() {
+        let (mut peer, inner) = tokio::io::duplex(64);
+        peer.write_all(b"inner-bytes").await.unwrap();
+        let mut stream = PrefixedStream::new(b"prefix-".to_vec(), inner);
+        assert_eq!(stream.buffered_len(), 7);
+        // Reads smaller than the prefix drain it piece by piece, then
+        // continue into the inner stream without a gap.
+        let mut got = [0u8; 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"pref");
+        assert_eq!(stream.buffered_len(), 3);
+        let mut rest = vec![0u8; 14];
+        stream.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"ix-inner-bytes");
+        assert_eq!(stream.buffered_len(), 0);
+        stream.write_all(b"outbound").await.unwrap();
+        let mut sent = [0u8; 8];
+        peer.read_exact(&mut sent).await.unwrap();
+        assert_eq!(&sent, b"outbound");
     }
 
     #[tokio::test]
