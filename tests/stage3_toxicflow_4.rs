@@ -826,7 +826,10 @@ fn stage3_toxicflow_4_reducer_digest_unchanged() {
         JournalRecord::SessionEnd { records: 4 },
     ];
     let out = replay(&tape);
-    assert_eq!(out.digest, "17b16df5de9c6b92");
+    // Digest fold covers lineage by length plus rolling prefix hash
+    // since the shared lineage log; the expanded-list fold value was
+    // 17b16df5de9c6b92 for this same tape.
+    assert_eq!(out.digest, "df28284c0fed8f8c");
 }
 
 fn percentile(sorted_ns: &[u64], p: f64) -> u64 {
