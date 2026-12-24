@@ -75,18 +75,18 @@ fn gapped_journal() -> Vec<JournalRecord> {
 
 fn assert_lineage_earlier(outcome: &toxicflow::replay::ReplayOutcome) {
     for f in &outcome.touches {
-        for s in &f.lineage.sources {
+        for s in f.lineage.iter() {
             assert!(
-                *s < f.as_of.0,
+                s < f.as_of.0,
                 "touch lineage cites seq {s}, not earlier than as-of {}",
                 f.as_of.0
             );
         }
     }
     for f in &outcome.imbalances {
-        for s in &f.lineage.sources {
+        for s in f.lineage.iter() {
             assert!(
-                *s < f.as_of.0,
+                s < f.as_of.0,
                 "imbalance lineage cites seq {s}, not earlier than as-of {}",
                 f.as_of.0
             );
@@ -149,19 +149,19 @@ fn a1_lineage_cites_only_earlier_ids_and_values_are_known() {
     let outcome = replay(&gapped_journal());
     assert_lineage_earlier(&outcome);
     // seq 3 feature: snapshot seq 2 plus nothing else before it.
-    assert_eq!(outcome.touches[0].lineage.sources, vec![2]);
+    assert_eq!(outcome.touches[0].lineage.sources(), vec![2]);
     assert_eq!(outcome.touches[0].bid_px, 100.0);
     assert_eq!(outcome.touches[0].ask_px, 100.1);
     assert!((outcome.touches[0].mid - 100.05).abs() < 1e-9);
     assert!((outcome.touches[0].spread - 0.1).abs() < 1e-9);
     // seq 7 feature: built on the resync snapshot at seq 6 only.
-    assert_eq!(outcome.touches[1].lineage.sources, vec![6]);
+    assert_eq!(outcome.touches[1].lineage.sources(), vec![6]);
     assert_eq!(outcome.touches[1].bid_px, 100.0);
     // L2 imbalance at seq 3: bids 6+3=9, asks 4+2=6 over the top 5.
     let imb = &outcome.imbalances[0];
     assert_eq!(imb.levels, 5);
     assert!((imb.imbalance - 3.0 / 15.0).abs() < 1e-9);
-    assert_eq!(imb.lineage.sources, vec![2]);
+    assert_eq!(imb.lineage.sources(), vec![2]);
 }
 
 #[test]

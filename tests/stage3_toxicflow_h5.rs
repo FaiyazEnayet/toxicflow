@@ -414,7 +414,10 @@ fn reference_tape() -> Vec<JournalRecord> {
 #[test]
 fn stage3_toxicflow_h5_reducer_digest_unchanged() {
     let out = replay(&reference_tape());
-    assert_eq!(out.digest, "17b16df5de9c6b92");
+    // Digest fold covers lineage by length plus rolling prefix hash
+    // since the shared lineage log; the expanded-list fold value was
+    // 17b16df5de9c6b92 for this same tape.
+    assert_eq!(out.digest, "df28284c0fed8f8c");
     assert_eq!(out.trades.len(), 0);
     assert_eq!(out.quotes.len(), 2);
     // Deterministic: a second replay of the same tape agrees.

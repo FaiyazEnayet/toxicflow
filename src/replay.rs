@@ -22,6 +22,12 @@
 //!   construction every cited ID is strictly earlier than the
 //!   feature's own as-of receipt ID; the triggering event is named by
 //!   the feature's as-of ID itself, never repeated in the lineage.
+//!   Features in one snapshot segment share a single append-only
+//!   lineage log and each records only how much of it it cites, so
+//!   lineage memory grows with the number of observations, not with
+//!   its square: a session journal holds one depth record per 100 ms
+//!   update, and copying the full source list into every feature
+//!   made long replays quadratic in time and memory.
 //! - L2 unavailability is logged explicitly, with the observation ID,
 //!   in the outcome log: no depth level beyond the touch is ever
 //!   trusted while the reducer is invalid.
@@ -33,6 +39,9 @@
 //! replay, the engine marks the stretch invalid, logs it, records
 //! the resync interval, and continues from the next snapshot, so the
 //! valid stretches still yield their features with full lineage.
+
+use std::fmt;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::metrics::{Quote, Trade};
 use crate::orderbook::{OrderBook, SyncResult};
@@ -142,13 +151,217 @@ pub enum Validity {
     Invalid(InvalidReason),
 }
 
+/// Append-only source log shared by every feature of one snapshot
+/// segment. The engine appends each applied depth sequence as it
+/// emits; a feature cites a prefix of the log, so later appends
+/// never change what an earlier feature cites. Each entry also
+/// carries the rolling FNV-1a hash of the prefix ending at it, so
+/// the replay digest can cover a feature's whole lineage in O(1)
+/// instead of formatting the expanded list.
+#[derive(Debug, Default)]
+struct LineageLog {
+    inner: RwLock<LineageLogInner>,
+}
+
+#[derive(Debug, Default)]
+struct LineageLogInner {
+    sources: Vec<u64>,
+    prefix_hashes: Vec<u64>,
+}
+
+impl LineageLog {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn with_first(seq: u64) -> Self {
+        let log = Self::empty();
+        log.push(seq);
+        log
+    }
+
+    fn from_sources(sources: Vec<u64>) -> Self {
+        let log = Self::empty();
+        for seq in sources {
+            log.push(seq);
+        }
+        log
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, LineageLogInner> {
+        match self.inner.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, LineageLogInner> {
+        match self.inner.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn push(&self, seq: u64) {
+        let mut inner = self.write();
+        let prev = inner.prefix_hashes.last().copied().unwrap_or(FNV_OFFSET);
+        let hash = fnv1a(prev, &seq.to_le_bytes());
+        inner.sources.push(seq);
+        inner.prefix_hashes.push(hash);
+    }
+
+    fn len(&self) -> usize {
+        self.read().sources.len()
+    }
+}
+
 /// Lineage of one derived feature: the observation IDs the
 /// pre-event book state was built from. Every ID here is strictly
 /// earlier than the feature's own as-of receipt ID.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The IDs live in a log shared with the other features of the same
+/// snapshot segment; this value records only the shared log and the
+/// length of the prefix it cites. Cloning a lineage is therefore
+/// O(1), and retaining one lineage per feature costs O(1) memory
+/// per feature on top of the one shared log. Read the cited IDs
+/// with [`Lineage::iter`] or [`Lineage::sources`]; the latter
+/// allocates a copy, at the caller's request.
+#[derive(Clone)]
 pub struct Lineage {
-    pub sources: Vec<u64>,
+    log: Arc<LineageLog>,
+    len: usize,
 }
+
+impl Lineage {
+    /// An empty lineage citing no observations.
+    pub fn empty() -> Self {
+        Self {
+            log: Arc::new(LineageLog::empty()),
+            len: 0,
+        }
+    }
+
+    /// A lineage citing exactly `sources`, in order. This builds a
+    /// private log; lineages produced by replay share one log per
+    /// snapshot segment instead.
+    pub fn from_sources(sources: Vec<u64>) -> Self {
+        let len = sources.len();
+        Self {
+            log: Arc::new(LineageLog::from_sources(sources)),
+            len,
+        }
+    }
+
+    /// Cite the whole current contents of a shared segment log.
+    fn snapshot(log: &Arc<LineageLog>) -> Self {
+        Self {
+            log: Arc::clone(log),
+            len: log.len(),
+        }
+    }
+
+    /// Number of observation IDs cited.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True when no observation IDs are cited.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The cited observation IDs, in order, as an owned copy.
+    pub fn sources(&self) -> Vec<u64> {
+        self.log.read().sources[..self.len].to_vec()
+    }
+
+    /// Iterate the cited observation IDs in order, without copying.
+    pub fn iter(&self) -> LineageIter<'_> {
+        LineageIter {
+            guard: self.log.read(),
+            pos: 0,
+            end: self.len,
+        }
+    }
+
+    /// The most recent cited observation ID, if any.
+    pub fn last(&self) -> Option<u64> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.log.read().sources[self.len - 1])
+        }
+    }
+
+    /// True when `seq` is among the cited observation IDs.
+    pub fn contains(&self, seq: u64) -> bool {
+        self.log.read().sources[..self.len].contains(&seq)
+    }
+
+    /// Rolling hash of the cited prefix, for the replay digest.
+    fn prefix_hash(&self) -> u64 {
+        if self.len == 0 {
+            FNV_OFFSET
+        } else {
+            self.log.read().prefix_hashes[self.len - 1]
+        }
+    }
+}
+
+impl Default for Lineage {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PartialEq for Lineage {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        if Arc::ptr_eq(&self.log, &other.log) {
+            return true;
+        }
+        self.log.read().sources[..self.len] == other.log.read().sources[..other.len]
+    }
+}
+
+impl Eq for Lineage {}
+
+impl fmt::Debug for Lineage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lineage")
+            .field("sources", &self.sources())
+            .finish()
+    }
+}
+
+/// Iterator over a [`Lineage`]'s cited observation IDs, in order.
+pub struct LineageIter<'a> {
+    guard: RwLockReadGuard<'a, LineageLogInner>,
+    pos: usize,
+    end: usize,
+}
+
+impl Iterator for LineageIter<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        if self.pos >= self.end {
+            return None;
+        }
+        let seq = self.guard.sources[self.pos];
+        self.pos += 1;
+        Some(seq)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.end - self.pos;
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for LineageIter<'_> {}
 
 /// One L1 touch feature at an as-of point: best bid/ask, mid, spread.
 #[derive(Debug, Clone, PartialEq)]
@@ -233,10 +446,13 @@ pub struct ReplayEngine {
     synced: bool,
     after_snapshot: bool,
     validity: Validity,
-    /// Snapshot seq plus applied depth seqs since the snapshot, in
-    /// order. The next feature's lineage is this list as it stands
-    /// before its triggering event, so every cited ID is earlier.
-    lineage_sources: Vec<u64>,
+    /// Shared append-only log of the snapshot seq plus applied
+    /// depth seqs since the snapshot, in order. The next feature's
+    /// lineage cites this log as it stands before its triggering
+    /// event, so every cited ID is earlier. A fresh log starts at
+    /// each snapshot, so features from an earlier segment keep
+    /// citing their own segment's sources.
+    lineage_log: Arc<LineageLog>,
     open_resync: Option<(u64, InvalidReason)>,
     touches: Vec<TouchFeature>,
     imbalances: Vec<ImbalanceFeature>,
@@ -261,7 +477,7 @@ impl ReplayEngine {
             synced: false,
             after_snapshot: false,
             validity: Validity::Invalid(InvalidReason::AwaitingSnapshot),
-            lineage_sources: Vec::new(),
+            lineage_log: Arc::new(LineageLog::empty()),
             open_resync: None,
             touches: Vec::new(),
             imbalances: Vec::new(),
@@ -333,7 +549,7 @@ impl ReplayEngine {
                 self.book = OrderBook::new();
                 self.synced = false;
                 self.after_snapshot = false;
-                self.lineage_sources.clear();
+                self.lineage_log = Arc::new(LineageLog::empty());
                 self.validity = Validity::Invalid(InvalidReason::AwaitingSnapshot);
                 self.open_resync(seq, InvalidReason::AwaitingSnapshot);
             }
@@ -352,7 +568,7 @@ impl ReplayEngine {
                 self.synced = true;
                 self.after_snapshot = true;
                 self.validity = Validity::Valid;
-                self.lineage_sources = vec![seq];
+                self.lineage_log = Arc::new(LineageLog::with_first(seq));
                 self.close_resync(seq);
             }
             JournalRecord::Depth {
@@ -444,9 +660,7 @@ impl ReplayEngine {
         let Some((bp, bq, ap, aq)) = self.book.touch() else {
             return;
         };
-        let lineage = Lineage {
-            sources: self.lineage_sources.clone(),
-        };
+        let lineage = Lineage::snapshot(&self.lineage_log);
         let sequence = SequenceId::for_depth(u_first, u_last);
         let mid = (bp + ap) / 2.0;
         self.touches.push(TouchFeature {
@@ -478,7 +692,7 @@ impl ReplayEngine {
                 lineage,
             });
         }
-        self.lineage_sources.push(seq);
+        self.lineage_log.push(seq);
     }
 
     /// Finish the replay: close out the digest and hand back the
@@ -535,16 +749,22 @@ fn bits(v: f64) -> String {
 
 /// Deterministic digest of the reduced state. The fold covers every
 /// emitted feature (with bit-exact floats and lineage), every trade
-/// and quote, and every resync interval, in order. Nothing in it
+/// and quote, and every resync interval, in order. A feature's
+/// lineage enters as its length plus the rolling hash of its cited
+/// prefix, so covering the lineage of every feature costs O(1) per
+/// feature; formatting the expanded source list per feature made
+/// the digest quadratic in the journal length. Nothing in it
 /// depends on wall-clock time, hash-map order, or process state, so
 /// two clean processes replaying the same journal agree exactly.
+/// Digest values are not comparable with the expanded-list fold
+/// used before the shared lineage log.
 pub fn replay_digest(outcome: &ReplayOutcome) -> String {
     let mut h = FNV_OFFSET;
     for f in &outcome.touches {
         h = fnv1a(
             h,
             format!(
-                "touch {} {} {} {} {} {} {} {} {:?}\n",
+                "touch {} {} {} {} {} {} {} {} lineage:{}:{:016x}\n",
                 f.as_of.0,
                 f.exchange_ms,
                 bits(f.bid_px),
@@ -553,7 +773,8 @@ pub fn replay_digest(outcome: &ReplayOutcome) -> String {
                 bits(f.ask_sz),
                 bits(f.mid),
                 bits(f.spread),
-                f.lineage.sources,
+                f.lineage.len(),
+                f.lineage.prefix_hash(),
             )
             .as_bytes(),
         );
@@ -562,12 +783,13 @@ pub fn replay_digest(outcome: &ReplayOutcome) -> String {
         h = fnv1a(
             h,
             format!(
-                "imbalance {} {} {} {} {:?}\n",
+                "imbalance {} {} {} {} lineage:{}:{:016x}\n",
                 f.as_of.0,
                 f.exchange_ms,
                 f.levels,
                 bits(f.imbalance),
-                f.lineage.sources,
+                f.lineage.len(),
+                f.lineage.prefix_hash(),
             )
             .as_bytes(),
         );
@@ -705,7 +927,7 @@ mod tests {
         assert_eq!(out.trades, ref_trades);
         assert_eq!(out.quotes, ref_quotes);
         assert_eq!(out.touches.len(), 1);
-        assert_eq!(out.touches[0].lineage.sources, vec![1]);
+        assert_eq!(out.touches[0].lineage.sources(), vec![1]);
     }
 
     #[test]
