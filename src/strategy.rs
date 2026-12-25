@@ -1363,6 +1363,7 @@ mod tests {
             let informed = toxic_half && i > n / 2;
             let dir = if informed { 1.0 } else { 0.0 };
             quotes.push(Quote {
+                segment: 0,
                 time_ms: t,
                 bid_px: mid - 0.05,
                 bid_sz: 5.0,
@@ -1415,6 +1416,7 @@ mod tests {
 
     fn quote_at(t: i64, bid: f64, ask: f64) -> Quote {
         Quote {
+            segment: 0,
             time_ms: t,
             bid_px: bid,
             bid_sz: 5.0,

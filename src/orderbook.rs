@@ -216,8 +216,14 @@ fn near_integer_tick(scaled: f64) -> bool {
 
 /// Convert a filter field (tick size, lot step, minimum quantity) to
 /// internal 1e-8 units. Returns `None` when the value is nonfinite,
-/// nonpositive, too large to convert exactly, or has more than eight
-/// decimal places.
+/// nonpositive, too large to convert exactly, has more than eight
+/// decimal places, or converts to less than one internal tick. The
+/// last case matters: a field of 1e-15 scales to 1e-7, which sits
+/// within the float-noise tolerance of zero, so it used to convert
+/// to exactly 0 ticks and every later remainder or division by that
+/// field would panic or divide by zero. A filter field must name at
+/// least one whole internal tick; the finest expressible field is
+/// 1e-8, one tick.
 fn scale_to_ticks(value: f64) -> Option<i64> {
     if !value.is_finite() || value <= 0.0 {
         return None;
@@ -229,7 +235,11 @@ fn scale_to_ticks(value: f64) -> Option<i64> {
     if !near_integer_tick(scaled) {
         return None;
     }
-    Some(to_ticks(value))
+    let ticks = to_ticks(value);
+    if ticks < 1 {
+        return None;
+    }
+    Some(ticks)
 }
 
 /// Why a price or quantity was rejected before conversion.
@@ -387,8 +397,11 @@ pub struct TickFilter {
 }
 
 impl TickFilter {
-    /// Build a filter. Every field must be finite, positive, and
-    /// representable at the internal 1e-8 scale.
+    /// Build a filter. Every field must be finite, positive,
+    /// representable at the internal 1e-8 scale, and at least one
+    /// whole internal tick (1e-8): a smaller field such as 1e-15
+    /// would convert to zero ticks and break every remainder check
+    /// that divides by it, so it is `InvalidFilter`, field by field.
     pub fn new(tick_size: f64, step_size: f64, min_qty: f64) -> Result<Self, TickError> {
         for v in [tick_size, step_size, min_qty] {
             if scale_to_ticks(v).is_none() {
@@ -1607,5 +1620,28 @@ mod tests {
         let r = b.apply_diff(12, 12, &[(100.0, 5.0)], &[(100.1, 4.0)]);
         assert_eq!(r, SyncResult::Applied);
         assert_eq!(b.best_bid(), Some((100.0, 5.0)));
+    }
+
+    #[test]
+    fn audit_tick_filter_field_below_one_tick_is_invalid() {
+        // Each field independently: 1e-15 scales to 1e-7 internal
+        // units, within float-noise tolerance of zero, and used to
+        // convert to exactly 0 ticks. Every position must error.
+        assert_eq!(
+            TickFilter::new(1e-15, 0.001, 0.001),
+            Err(TickError::InvalidFilter)
+        );
+        assert_eq!(
+            TickFilter::new(0.01, 1e-15, 0.001),
+            Err(TickError::InvalidFilter)
+        );
+        assert_eq!(
+            TickFilter::new(0.01, 0.001, 1e-15),
+            Err(TickError::InvalidFilter)
+        );
+        // The boundary itself is valid: one whole internal tick in
+        // every field is the finest expressible filter.
+        assert!(TickFilter::new(0.00000001, 0.00000001, 0.00000001).is_ok());
+        assert!(TickFilter::new(0.01, 0.001, 0.001).is_ok());
     }
 }

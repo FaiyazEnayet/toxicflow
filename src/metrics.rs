@@ -44,6 +44,16 @@ pub struct Quote {
     pub bid_sz: f64,
     pub ask_px: f64,
     pub ask_sz: f64,
+    /// Acquisition segment id. Segment 0 is the original continuous
+    /// session; a reconnect or resync that starts a fresh book
+    /// observation increments it. The first quote of a new segment
+    /// has no predecessor inside its segment, so no flow is ever
+    /// measured across a segment change: `ofi_events` and `ofi_bars`
+    /// reset that quote's contribution to zero, and `bar_status`
+    /// flags its bar as a segment boundary. Quotes from a single
+    /// continuous session all carry segment 0 and behave exactly as
+    /// before this field existed.
+    pub segment: u32,
 }
 
 impl Quote {
@@ -72,9 +82,39 @@ pub struct Bucket {
     pub imbalance: f64,
 }
 
+/// Largest number of buckets one splitting call (or one trade fed to
+/// `LiveVpin`) may expand into. An expansion past this is not a
+/// plausible VPIN input; it is an unrepresentable ratio of trade
+/// quantity to bucket volume (for example a quantity of 1e17 against
+/// a bucket of 1.0), and materializing it would allocate without
+/// bound. Such an expansion is rejected whole instead of truncated:
+/// `volume_buckets_sized` returns no buckets, and `LiveVpin` skips
+/// the offending trade with its state unchanged. A truncated bucket
+/// list would silently report a VPIN over the wrong volume.
+pub const MAX_BUCKETS_PER_EXPANSION: usize = 1_000_000;
+
+/// True when a bucket volume is large enough for the splitter's
+/// completion test to mean anything. Completion is
+/// `filled >= bucket_vol - 1e-9`, so a bucket at or below 1e-9 would
+/// complete on any positive fill, including a partial one, and a
+/// bucket far below the trade quantity makes the proportional split
+/// lose the take to rounding (`1.0 - frac` rounds back to 1.0), so
+/// the remaining quantity never shrinks. Both are rejected as
+/// unrepresentable rather than looped on.
+fn bucket_scale_ok(bucket_vol: f64) -> bool {
+    bucket_vol.is_finite() && bucket_vol > 1e-9
+}
+
 /// Split signed trade flow into buckets of exactly `bucket_vol` base units.
 /// A trade straddling a boundary is split proportionally. A trailing
 /// partially-filled bucket is dropped.
+///
+/// Returns no buckets when the expansion is unrepresentable: a
+/// bucket volume at or below 1e-9, a split step that makes no
+/// floating-point progress, or more than
+/// `MAX_BUCKETS_PER_EXPANSION` completed buckets. Ordinary inputs
+/// split exactly as before; the guards only fire where the old loop
+/// would not terminate or would allocate without bound.
 ///
 /// The input is sorted only when it is not already in time order:
 /// recorded trades arrive verified ordered (parquet reads reject
@@ -102,6 +142,9 @@ fn buckets_from_ordered<'a>(
     bucket_vol: f64,
 ) -> Vec<Bucket> {
     let v = bucket_vol;
+    if !bucket_scale_ok(v) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let (mut buy, mut sell, mut filled) = (0.0, 0.0, 0.0);
     let mut end_time = 0i64;
@@ -112,6 +155,7 @@ fn buckets_from_ordered<'a>(
             (t.qty, 0.0)
         };
         while rb + rs > 1e-12 {
+            let remaining_before = rb + rs;
             let take = (v - filled).min(rb + rs);
             let frac = take / (rb + rs);
             buy += rb * frac;
@@ -119,6 +163,14 @@ fn buckets_from_ordered<'a>(
             filled += take;
             rb *= 1.0 - frac;
             rs *= 1.0 - frac;
+            if rb + rs >= remaining_before {
+                // The take was lost to rounding (quantity 1e17
+                // against a bucket of 1.0 gives frac 1e-17, and
+                // 1.0 - frac is exactly 1.0), so this loop would
+                // never shrink the remainder. Reject the whole
+                // expansion instead of spinning or truncating.
+                return Vec::new();
+            }
             end_time = end_time.max(t.time_ms);
             if filled >= v - 1e-9 {
                 out.push(Bucket {
@@ -127,6 +179,9 @@ fn buckets_from_ordered<'a>(
                     sell_vol: sell,
                     imbalance: (buy - sell).abs() / v,
                 });
+                if out.len() > MAX_BUCKETS_PER_EXPANSION {
+                    return Vec::new();
+                }
                 buy = 0.0;
                 sell = 0.0;
                 filled = 0.0;
@@ -205,6 +260,9 @@ impl LiveVpin {
     /// is the number of completed buckets in the rolling VPIN mean.
     /// Panics on a non-positive or non-finite bucket volume: a bucket
     /// of zero volume can never fill and would stall the estimator.
+    /// A positive bucket volume at or below 1e-9 is accepted here but
+    /// every feed is rejected as unrepresentable (see
+    /// `bucket_scale_ok`), leaving the estimator empty.
     pub fn new(bucket_vol: f64, window: usize) -> Self {
         assert!(
             bucket_vol > 0.0 && bucket_vol.is_finite(),
@@ -240,15 +298,40 @@ impl LiveVpin {
     }
 
     /// Feed an already time-ordered trade stream.
+    ///
+    /// A trade whose expansion is unrepresentable (bucket volume at
+    /// or below 1e-9, a split step that makes no floating-point
+    /// progress, or more than `MAX_BUCKETS_PER_EXPANSION` buckets
+    /// from this one trade) is skipped whole: the estimator state is
+    /// restored to exactly what it was before the trade, and later
+    /// trades in the same call still feed normally. This mirrors
+    /// `volume_buckets_sized` returning no buckets for the same
+    /// input, adapted to a stateful estimator that cannot unreport
+    /// buckets it already completed.
     fn feed_ordered<'a>(&mut self, trades: impl Iterator<Item = &'a Trade>) {
         let v = self.bucket_vol;
+        if !bucket_scale_ok(v) {
+            return;
+        }
         for t in trades {
+            // Snapshot the open-bucket state so an unrepresentable
+            // trade can be rolled back whole, including any buckets
+            // it completed before the guard fired.
+            let saved = (
+                self.buy,
+                self.sell,
+                self.filled,
+                self.end_time,
+                self.buckets.len(),
+            );
             let (mut rb, mut rs) = if t.is_buyer_maker {
                 (0.0, t.qty)
             } else {
                 (t.qty, 0.0)
             };
+            let mut rejected = false;
             while rb + rs > 1e-12 {
+                let remaining_before = rb + rs;
                 let take = (v - self.filled).min(rb + rs);
                 let frac = take / (rb + rs);
                 self.buy += rb * frac;
@@ -256,6 +339,10 @@ impl LiveVpin {
                 self.filled += take;
                 rb *= 1.0 - frac;
                 rs *= 1.0 - frac;
+                if rb + rs >= remaining_before {
+                    rejected = true;
+                    break;
+                }
                 self.end_time = self.end_time.max(t.time_ms);
                 if self.filled >= v - 1e-9 {
                     self.buckets.push(Bucket {
@@ -264,10 +351,21 @@ impl LiveVpin {
                         sell_vol: self.sell,
                         imbalance: (self.buy - self.sell).abs() / v,
                     });
+                    if self.buckets.len() - saved.4 > MAX_BUCKETS_PER_EXPANSION {
+                        rejected = true;
+                        break;
+                    }
                     self.buy = 0.0;
                     self.sell = 0.0;
                     self.filled = 0.0;
                 }
+            }
+            if rejected {
+                self.buy = saved.0;
+                self.sell = saved.1;
+                self.filled = saved.2;
+                self.end_time = saved.3;
+                self.buckets.truncate(saved.4);
             }
         }
     }
@@ -324,16 +422,35 @@ pub struct FlowBar {
 #[derive(Debug, Clone, Copy)]
 pub struct BarStatus {
     pub time_ms: i64,
-    /// True when at least one quote was observed inside this bar.
-    /// Carried-forward bars are `false`: a missing quote is never
-    /// promoted to an observed one.
+    /// True only when this bar was fully observed within a single
+    /// acquisition segment: at least one quote fell inside it and no
+    /// segment boundary did. Carried-forward bars are `false`: a
+    /// missing quote is never promoted to an observed one. A bar
+    /// containing the first quote of a new segment is also `false`,
+    /// even though quotes were seen in it, because the part of the
+    /// bar before the boundary belongs to the previous segment (or
+    /// to an outage), so the bar as a whole was not observed under
+    /// one continuous book. Window consumers that require every bar
+    /// in a window to be `observed` therefore never admit a window
+    /// crossing a segment boundary; the first fully observed bar of
+    /// the new segment is the next bar that contains quotes from
+    /// that segment alone. This mirrors the boundary-bar exclusion
+    /// in `kyle_lambda`.
     pub observed: bool,
+    /// True when this bar contains the first quote of a segment
+    /// other than the segment of the preceding quote. Distinguishes
+    /// a boundary bar (quotes present, `observed` still `false`)
+    /// from a merely empty bar (no quotes, `observed` `false`).
+    pub segment_boundary: bool,
     /// Milliseconds from the end of this bar back to the most recent
     /// observed quote. Small for fresh bars; grows across an outage.
     pub quote_age_ms: i64,
 }
 
-/// Observation status for every bar on the `ofi_bars` grid.
+/// Observation status for every bar on the `ofi_bars` grid. See
+/// `BarStatus::observed` for the segment-boundary rule; on
+/// single-segment input every status is exactly as before segments
+/// existed.
 pub fn bar_status(quotes: &[Quote], bar_ms: i64) -> Vec<BarStatus> {
     if quotes.is_empty() || bar_ms <= 0 {
         return Vec::new();
@@ -347,6 +464,15 @@ pub fn bar_status(quotes: &[Quote], bar_ms: i64) -> Vec<BarStatus> {
             observed[idx] = true;
         }
     }
+    let mut boundary = vec![false; n];
+    for w in quotes.windows(2) {
+        if w[1].segment != w[0].segment && w[1].time_ms >= t0 {
+            let idx = ((w[1].time_ms - t0) / bar_ms) as usize;
+            if idx < n {
+                boundary[idx] = true;
+            }
+        }
+    }
     let mut out = Vec::with_capacity(n);
     let mut last_q = quotes[0].time_ms;
     let mut qi = 0usize;
@@ -358,7 +484,8 @@ pub fn bar_status(quotes: &[Quote], bar_ms: i64) -> Vec<BarStatus> {
         }
         out.push(BarStatus {
             time_ms: t0 + i as i64 * bar_ms,
-            observed: obs,
+            observed: obs && !boundary[i],
+            segment_boundary: boundary[i],
             quote_age_ms: bar_end - last_q,
         });
     }
@@ -487,6 +614,21 @@ fn drop_bar(
 /// OLS slope and R^2 from rolling sums, with the same acceptance
 /// rules as the direct per-window computation: `None` below 10
 /// points or when either variance is zero.
+///
+/// The zero-variance test is scale-aware. A flat decimal series
+/// (signed_vol 0.1 and dmid 0.1 on every bar) does not center to
+/// exactly zero through the raw sums: cancellation leaves a small
+/// positive residue, and the old `cxx <= 0.0` test accepted it,
+/// reporting a lambda fitted to rounding noise. The centered sum
+/// must now exceed 1e-12 of the raw second-moment scale of its own
+/// series, which is the level below which the raw-sum cancellation
+/// error (a few ulps of that scale, accumulated over the rolling
+/// window) can account for the whole centered sum. In relative
+/// terms a series whose standard deviation is under about 1e-6 of
+/// its root-mean-square level is treated as flat, at any offset:
+/// constant flow at 0.1, at 0.2, and at 1e6 all return `None`,
+/// while a genuinely varying series, including one varying around
+/// a large offset, clears the guard by orders of magnitude.
 fn ols_from_sums(n: usize, sx: f64, sy: f64, sxx: f64, sxy: f64, syy: f64) -> Option<(f64, f64)> {
     if n < 10 {
         return None;
@@ -495,7 +637,9 @@ fn ols_from_sums(n: usize, sx: f64, sy: f64, sxx: f64, sxy: f64, syy: f64) -> Op
     let cxx = sxx - sx * sx / nf;
     let cxy = sxy - sx * sy / nf;
     let cyy = syy - sy * sy / nf;
-    if cxx <= 0.0 || cyy <= 0.0 {
+    let x_scale = sxx.abs().max(sx * sx / nf);
+    let y_scale = syy.abs().max(sy * sy / nf);
+    if !cxx.is_finite() || !cyy.is_finite() || cxx <= 1e-12 * x_scale || cyy <= 1e-12 * y_scale {
         return None;
     }
     let lambda = cxy / cxx;
@@ -504,11 +648,15 @@ fn ols_from_sums(n: usize, sx: f64, sy: f64, sxx: f64, sxy: f64, syy: f64) -> Op
 }
 
 /// Per-event OFI contribution, Cont-Kukanov-Stoikov (2014).
-/// First event contributes 0 (no previous quote). Events are raw
-/// consecutive-quote comparisons, so the first event after a feed
-/// outage spans the gap; `ofi_bars` resets that contribution when
-/// aggregating onto a bar grid, where segment boundaries are
-/// defined.
+/// First event contributes 0 (no previous quote). The first quote
+/// of a new acquisition segment also contributes 0: it has no
+/// predecessor inside its segment, and comparing it against the
+/// last quote of the previous segment would book the whole
+/// resync book change as order flow. Within one segment events are
+/// raw consecutive-quote comparisons, so the first event after a
+/// feed outage that was not marked with a new segment still spans
+/// the gap; `ofi_bars` resets that contribution when aggregating
+/// onto a bar grid.
 pub fn ofi_events(quotes: &[Quote]) -> Vec<f64> {
     let mut out = Vec::with_capacity(quotes.len());
     for (i, q) in quotes.iter().enumerate() {
@@ -517,6 +665,10 @@ pub fn ofi_events(quotes: &[Quote]) -> Vec<f64> {
             continue;
         }
         let p = &quotes[i - 1];
+        if q.segment != p.segment {
+            out.push(0.0);
+            continue;
+        }
         let mut e = 0.0;
         if q.bid_px > p.bid_px {
             e += q.bid_sz;
@@ -614,6 +766,16 @@ impl std::error::Error for BarError {}
 /// enter the first rolling window that gap censoring admits, since
 /// the recovery bar itself counts as observed (issue #120).
 ///
+/// The same reset applies when the quote's acquisition segment
+/// differs from the previous quote's, even when no bar was empty:
+/// a resync can recover inside the same bar, or in the very next
+/// bar, and the book change across the boundary is still not order
+/// flow. The reset is applied here as well as in `ofi_events`, so
+/// an event slice computed without segment knowledge cannot leak a
+/// cross-boundary contribution into a bar. Later quotes of the new
+/// segment count normally, including later quotes in the recovery
+/// bar itself.
+///
 /// Returns `Err` on empty input, a non-positive bar size, an event
 /// slice whose length differs from the quotes, non-monotonic quote
 /// timestamps, or a bar timestamp that would overflow i64.
@@ -664,9 +826,14 @@ pub fn ofi_bars(quotes: &[Quote], events: &[f64], bar_ms: i64) -> Result<Vec<Ofi
         }
         // Segment reset: an empty bar between the previous quote's
         // bar and this one means this quote is the first observation
-        // after an outage, and its event spans the gap.
+        // after an outage, and its event spans the gap. A change of
+        // acquisition segment resets for the same reason even with
+        // no empty bar: the previous quote belongs to a different
+        // book observation, so the event compares across a resync.
+        // `prev` is the previous quote here (it is only reassigned
+        // below), and on the first quote `prev_idx` is `None`.
         let contribution = match prev_idx {
-            Some(p) if idx > p + 1 => 0.0,
+            Some(p) if idx > p + 1 || q.segment != prev.segment => 0.0,
             _ => *e,
         };
         let row = &mut bars[idx];
@@ -924,12 +1091,17 @@ mod tests {
     }
 
     fn q(t: i64, bp: f64, bq: f64, ap: f64, aq: f64) -> Quote {
+        qs(t, 0, bp, bq, ap, aq)
+    }
+
+    fn qs(t: i64, segment: u32, bp: f64, bq: f64, ap: f64, aq: f64) -> Quote {
         Quote {
             time_ms: t,
             bid_px: bp,
             bid_sz: bq,
             ask_px: ap,
             ask_sz: aq,
+            segment,
         }
     }
 
@@ -1076,6 +1248,255 @@ mod tests {
             (window_sum - 2.0).abs() < 1e-9,
             "cross-gap OFI leaked into the first eligible window: {window_sum}"
         );
+    }
+
+    #[test]
+    fn audit_segment_recovery_bar_ofi_is_zero() {
+        // Audit fixture: quote at 900 ms (bid 100 x 1, ask 103),
+        // then the first quote of segment 1 at 1050 ms (bid 101 x 20,
+        // ask 103), on a 1 s bar grid. Read as one continuous book
+        // the bid step up would book +20 of OFI into the recovery
+        // bar; across a segment boundary it must book zero.
+        let quotes = vec![
+            qs(900, 0, 100.0, 1.0, 103.0, 1.0),
+            qs(1_050, 1, 101.0, 20.0, 103.0, 1.0),
+        ];
+        let events = ofi_events(&quotes);
+        assert_eq!(events, vec![0.0, 0.0]);
+        let bars = ofi_bars(&quotes, &events, 1_000).expect("valid fixture");
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[1].0, 1_000);
+        assert_eq!(bars[1].1, 0.0, "recovery bar OFI must be 0, not +20");
+        // The reset also holds for an event slice computed without
+        // segment knowledge: ofi_bars applies it itself.
+        let naive = ofi_bars(&quotes, &[0.0, 20.0], 1_000).expect("valid fixture");
+        assert_eq!(naive[1].1, 0.0);
+        // The recovery bar is a segment boundary, not fully observed,
+        // so no window requiring observed bars crosses into it.
+        let status = bar_status(&quotes, 1_000);
+        assert!(status[0].observed && !status[0].segment_boundary);
+        assert!(!status[1].observed && status[1].segment_boundary);
+    }
+
+    #[test]
+    fn audit_segment_same_bar_recovery_ofi_is_zero() {
+        // Recovery inside the same 1 s bar as the pre-outage quote,
+        // then a second quote of the new segment in that bar. The
+        // cross-boundary contribution is zero; the within-segment
+        // bid size growth of 2 counts normally.
+        let quotes = vec![
+            qs(100, 0, 100.0, 1.0, 103.0, 1.0),
+            qs(900, 1, 101.0, 20.0, 103.0, 1.0),
+            qs(950, 1, 101.0, 22.0, 103.0, 1.0),
+        ];
+        let events = ofi_events(&quotes);
+        assert_eq!(events, vec![0.0, 0.0, 2.0]);
+        let bars = ofi_bars(&quotes, &events, 1_000).expect("valid fixture");
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].1, 2.0);
+        let status = bar_status(&quotes, 1_000);
+        assert_eq!(status.len(), 1);
+        assert!(!status[0].observed && status[0].segment_boundary);
+    }
+
+    #[test]
+    fn audit_segment_separated_bar_recovery_ofi_is_zero() {
+        // Recovery two bars later, with an empty bar between: both
+        // the empty-bar rule and the segment rule reset the event,
+        // and bar_status tells the empty bar apart from the
+        // boundary bar.
+        let quotes = vec![
+            qs(900, 0, 100.0, 1.0, 103.0, 1.0),
+            qs(2_500, 1, 101.0, 20.0, 103.0, 1.0),
+            qs(3_500, 1, 101.0, 20.0, 103.0, 1.0),
+        ];
+        let events = ofi_events(&quotes);
+        assert_eq!(events, vec![0.0, 0.0, 0.0]);
+        let bars = ofi_bars(&quotes, &events, 1_000).expect("valid fixture");
+        assert_eq!(bars.len(), 4);
+        assert_eq!(bars[2].1, 0.0, "recovery bar OFI must be 0, not +20");
+        let status = bar_status(&quotes, 1_000);
+        assert!(status[0].observed && !status[0].segment_boundary);
+        assert!(!status[1].observed && !status[1].segment_boundary);
+        assert!(!status[2].observed && status[2].segment_boundary);
+        // The next bar of the new segment is fully observed again.
+        assert!(status[3].observed && !status[3].segment_boundary);
+    }
+
+    #[test]
+    fn audit_segment_continuous_control_keeps_ofi() {
+        // The audit fixture with both quotes in segment 0: the same
+        // book change is genuine flow and keeps its +20, so the
+        // segment reset changes nothing on continuous data.
+        let quotes = vec![
+            qs(900, 0, 100.0, 1.0, 103.0, 1.0),
+            qs(1_050, 0, 101.0, 20.0, 103.0, 1.0),
+        ];
+        let events = ofi_events(&quotes);
+        assert_eq!(events, vec![0.0, 20.0]);
+        let bars = ofi_bars(&quotes, &events, 1_000).expect("valid fixture");
+        assert_eq!(bars[1].1, 20.0);
+        let status = bar_status(&quotes, 1_000);
+        assert!(status.iter().all(|s| s.observed && !s.segment_boundary));
+    }
+
+    #[test]
+    fn audit_segment_pre_recovery_book_does_not_change_post_flow() {
+        // Changing the pre-recovery book entirely must leave every
+        // post-recovery event and bar unchanged: nothing measured
+        // after the boundary may depend on the old segment.
+        let post = [
+            qs(1_050, 1, 101.0, 20.0, 103.0, 1.0),
+            qs(1_100, 1, 101.0, 25.0, 103.0, 1.0),
+        ];
+        let mut a = vec![qs(900, 0, 100.0, 1.0, 103.0, 1.0)];
+        a.extend_from_slice(&post);
+        let mut b = vec![qs(900, 0, 50.0, 999.0, 51.0, 888.0)];
+        b.extend_from_slice(&post);
+        let ea = ofi_events(&a);
+        let eb = ofi_events(&b);
+        assert_eq!(ea[1..], eb[1..]);
+        assert_eq!(ea[1..], [0.0, 5.0]);
+        let bars_a = ofi_bars(&a, &ea, 1_000).expect("valid fixture");
+        let bars_b = ofi_bars(&b, &eb, 1_000).expect("valid fixture");
+        assert_eq!(bars_a[1], bars_b[1]);
+        assert_eq!(bars_a[1].1, 5.0);
+    }
+
+    #[test]
+    fn audit_bucket_splitter_unrepresentable_expansion_terminates() {
+        // Quantity 1e17 against a bucket of 1.0, and quantity 1
+        // against a bucket of 1e-17: both used to loop without
+        // progress. Both are now rejected whole, with no buckets
+        // and no unbounded allocation.
+        let huge = [Trade {
+            time_ms: 0,
+            price: 100.0,
+            qty: 1e17,
+            is_buyer_maker: false,
+        }];
+        assert!(volume_buckets_sized(&huge, 1.0).is_empty());
+        let unit = [Trade {
+            time_ms: 0,
+            price: 100.0,
+            qty: 1.0,
+            is_buyer_maker: false,
+        }];
+        assert!(volume_buckets_sized(&unit, 1e-17).is_empty());
+        // A finite expansion past the cap is also rejected whole
+        // rather than truncated to the cap.
+        let over_cap = [Trade {
+            time_ms: 0,
+            price: 100.0,
+            qty: (MAX_BUCKETS_PER_EXPANSION + 1) as f64,
+            is_buyer_maker: false,
+        }];
+        assert!(volume_buckets_sized(&over_cap, 1.0).is_empty());
+        // Ordinary splits are unchanged: 100 unit buys in buckets
+        // of 10 give 10 buckets of pure buy imbalance.
+        let ordinary = volume_buckets_sized(&one_sided(100), 10.0);
+        assert_eq!(ordinary.len(), 10);
+        assert!(ordinary
+            .iter()
+            .all(|b| b.buy_vol == 10.0 && b.sell_vol == 0.0 && b.imbalance == 1.0));
+    }
+
+    #[test]
+    fn audit_live_vpin_unrepresentable_trade_is_skipped_whole() {
+        // The same two fixtures through the live estimator: the
+        // offending trade is skipped with state unchanged, and a
+        // later ordinary trade still feeds normally.
+        let mut est = LiveVpin::new(1.0, 20);
+        est.feed(&[Trade {
+            time_ms: 0,
+            price: 100.0,
+            qty: 1e17,
+            is_buyer_maker: false,
+        }]);
+        assert_eq!(est.completed(), 0);
+        assert_eq!(est.partial_fill(), 0.0);
+        assert!(est.vpin().is_nan());
+        est.feed(&[Trade {
+            time_ms: 1,
+            price: 100.0,
+            qty: 1.0,
+            is_buyer_maker: false,
+        }]);
+        assert_eq!(est.completed(), 1);
+        assert_eq!(est.vpin(), 1.0);
+
+        let mut tiny = LiveVpin::new(1e-17, 20);
+        tiny.feed(&[Trade {
+            time_ms: 0,
+            price: 100.0,
+            qty: 1.0,
+            is_buyer_maker: false,
+        }]);
+        assert_eq!(tiny.completed(), 0);
+        assert_eq!(tiny.partial_fill(), 0.0);
+        assert!(tiny.vpin().is_nan());
+    }
+
+    #[test]
+    fn audit_kyle_flat_decimal_flow_is_none() {
+        // Flat decimal flow: the centered sums are pure cancellation
+        // residue, not variance, at 0.1, at 0.2, and at a large
+        // offset. All must return None.
+        for level in [0.1, 0.2, 1_000_000.1] {
+            let bars: Vec<FlowBar> = (0..10)
+                .map(|i| FlowBar {
+                    time_ms: i,
+                    signed_vol: level,
+                    dmid: level,
+                    gap_before: false,
+                })
+                .collect();
+            assert!(
+                kyle_lambda(&bars, 10).last().unwrap().is_none(),
+                "flat flow at {level} must give no lambda"
+            );
+        }
+        // Near-constant around a large offset: alternating
+        // 1e6 - 0.1 and 1e6 + 0.1 against a genuinely varying dmid
+        // is still flat at the scale of its own level.
+        let bars: Vec<FlowBar> = (0..10)
+            .map(|i| FlowBar {
+                time_ms: i,
+                signed_vol: 1_000_000.0 + if i % 2 == 0 { -0.1 } else { 0.1 },
+                dmid: i as f64 * 0.01,
+                gap_before: false,
+            })
+            .collect();
+        assert!(kyle_lambda(&bars, 10).last().unwrap().is_none());
+    }
+
+    #[test]
+    fn audit_kyle_genuinely_varying_flow_still_some() {
+        // Genuine variation around a large offset clears the
+        // scale-aware guard: signed_vol steps of 1000 around 1e6
+        // with dmid twice the step count gives lambda 0.002.
+        let bars: Vec<FlowBar> = (0..10)
+            .map(|i| FlowBar {
+                time_ms: i,
+                signed_vol: 1_000_000.0 + i as f64 * 1_000.0,
+                dmid: 2.0 * i as f64,
+                gap_before: false,
+            })
+            .collect();
+        let (lambda, r2) = kyle_lambda(&bars, 10).last().unwrap().unwrap();
+        assert!((lambda - 0.002).abs() < 1e-9, "got {lambda}");
+        assert!((r2 - 1.0).abs() < 1e-9, "got {r2}");
+        // Genuine small-decimal variation also clears it.
+        let bars: Vec<FlowBar> = (0..10)
+            .map(|i| FlowBar {
+                time_ms: i,
+                signed_vol: 0.1 * (i as f64 + 1.0),
+                dmid: 0.2 * (i as f64 + 1.0),
+                gap_before: false,
+            })
+            .collect();
+        let (lambda, _) = kyle_lambda(&bars, 10).last().unwrap().unwrap();
+        assert!((lambda - 2.0).abs() < 1e-9, "got {lambda}");
     }
 
     /// H1 fixture helpers: a deterministic trade stream with

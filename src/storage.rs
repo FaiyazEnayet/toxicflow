@@ -121,6 +121,10 @@ fn quotes_schema() -> Schema {
         Field::new("bid_sz", DataType::Float64, false),
         Field::new("ask_px", DataType::Float64, false),
         Field::new("ask_sz", DataType::Float64, false),
+        // Acquisition segment. Readers treat a missing column as
+        // segment 0, so quote files written before segments existed
+        // stay readable; new files always carry the column.
+        Field::new("segment", DataType::Int64, false),
     ])
 }
 
@@ -220,6 +224,9 @@ fn quotes_batch(schema: &Arc<Schema>, quotes: &[Quote]) -> Result<RecordBatch, B
             )),
             Arc::new(Float64Array::from_iter_values(
                 quotes.iter().map(|q| q.ask_sz),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                quotes.iter().map(|q| q.segment as i64),
             )),
         ],
     )?)
@@ -405,6 +412,14 @@ pub fn read_quotes(path: &str) -> Result<Vec<Quote>, StorageError> {
         let bq = col_f64(&b, "bid_sz", row_offset)?;
         let ap = col_f64(&b, "ask_px", row_offset)?;
         let aq = col_f64(&b, "ask_sz", row_offset)?;
+        // Backward-compatible optional column: files written before
+        // segments existed have no segment column and read as the
+        // single original segment 0.
+        let segment = if b.column_by_name("segment").is_some() {
+            col_i64(&b, "segment", row_offset)?
+        } else {
+            vec![0; b.num_rows()]
+        };
         for i in 0..b.num_rows() {
             let row = row_offset + i;
             check_timestamp(row, time[i], &mut prev_time)?;
@@ -419,12 +434,20 @@ pub fn read_quotes(path: &str) -> Result<Vec<Quote>, StorageError> {
                     reason: "bid price must be below ask price (crossed book)".to_string(),
                 });
             }
+            if segment[i] < 0 || segment[i] > u32::MAX as i64 {
+                return Err(StorageError::InvalidValue {
+                    column: "segment".to_string(),
+                    row,
+                    reason: "segment id must fit in u32".to_string(),
+                });
+            }
             out.push(Quote {
                 time_ms: time[i],
                 bid_px: bp[i],
                 bid_sz: bq[i],
                 ask_px: ap[i],
                 ask_sz: aq[i],
+                segment: segment[i] as u32,
             });
         }
     }
@@ -744,14 +767,55 @@ fn segment_index(name: &str) -> Option<u64> {
         .ok()
 }
 
+/// Check that `dir` can hold a fresh recording without touching
+/// anything already there: a missing directory and an existing
+/// empty directory are both fine, an existing file or a non-empty
+/// directory is refused. This check modifies nothing, so callers
+/// can run it before any other setup and a refused second recording
+/// leaves the first session byte for byte untouched.
+pub fn check_fresh_output_dir(dir: &Path) -> Result<(), StorageError> {
+    match std::fs::metadata(dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(StorageError::Io(format!(
+                    "output path {} already exists and is not a directory; refusing to overwrite it",
+                    dir.display()
+                )));
+            }
+            let mut rd = std::fs::read_dir(dir).map_err(|e| StorageError::Io(e.to_string()))?;
+            if rd.next().is_some() {
+                return Err(StorageError::Io(format!(
+                    "output directory {} already exists and is not empty; refusing to overwrite the existing session",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StorageError::Io(e.to_string())),
+    }
+}
+
+/// Create `dir` (and any missing parents) for a fresh recording,
+/// refusing an occupied directory exactly as
+/// [`check_fresh_output_dir`] does. The emptiness check runs again
+/// after creation so a directory filled between the first check and
+/// creation is still refused before anything is written into it.
+pub fn create_fresh_output_dir(dir: &Path) -> Result<(), StorageError> {
+    check_fresh_output_dir(dir)?;
+    std::fs::create_dir_all(dir).map_err(|e| StorageError::Io(e.to_string()))?;
+    check_fresh_output_dir(dir)
+}
+
 /// Journal sink that writes each batch as one segment file,
 /// `seg-NNNNNN.parquet`, inside a journal directory. A batch is
 /// written to a `.tmp` file, synced, and renamed into place, so a
 /// segment only becomes visible to replay once it is complete: a
 /// process killed mid-write leaves a `.tmp` file that replay
 /// ignores, and every completed batch survives. One journal
-/// directory holds one session; segment numbering continues after
-/// the highest existing segment rather than overwriting it.
+/// directory holds one session: creating a sink over a non-empty
+/// directory is refused instead of appending a second session to
+/// the first session's journal or overwriting its segments.
 pub struct JournalFileSink {
     dir: PathBuf,
     next_segment: u64,
@@ -759,20 +823,10 @@ pub struct JournalFileSink {
 
 impl JournalFileSink {
     pub fn create(dir: &Path) -> Result<Self, StorageError> {
-        std::fs::create_dir_all(dir).map_err(|e| StorageError::Io(e.to_string()))?;
-        let mut next = 0u64;
-        let rd = std::fs::read_dir(dir).map_err(|e| StorageError::Io(e.to_string()))?;
-        for entry in rd {
-            let entry = entry.map_err(|e| StorageError::Io(e.to_string()))?;
-            if let Some(name) = entry.file_name().to_str() {
-                if let Some(idx) = segment_index(name) {
-                    next = next.max(idx + 1);
-                }
-            }
-        }
+        create_fresh_output_dir(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
-            next_segment: next,
+            next_segment: 0,
         })
     }
 }
@@ -1037,7 +1091,21 @@ fn check_levels(seq: usize, side: &str, levels: &[(f64, f64)], violations: &mut 
 /// (`u_first <= last_update_id + 1 <= u_last`): a journal written
 /// before the bridging updates were recorded fails here with the
 /// size of the gap, instead of reconstructing a silently wrong book.
+///
+/// The same pass also runs the reconstruction book simulation, so
+/// the validator, [`reconstruct_session`], and the typed replay
+/// reducer share one set of invariants: a crossed snapshot, a depth
+/// update that crosses the book, a terminal update id that does not
+/// advance past the previous one (an equal terminal id is a stale
+/// redelivery, while a range overlapping the previous range and
+/// ending past it is valid), and timestamps that go backwards
+/// within the depth stream or within the trade stream are all
+/// violations here and rejections there. Timestamps are compared
+/// per stream, not across streams: a snapshot merge journals its
+/// buffered depth updates after trades that arrived while the merge
+/// was pending, so depth and trade times legitimately interleave.
 pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
+    use crate::orderbook::{OrderBook, SyncResult};
     let mut violations = Vec::new();
     if records.is_empty() {
         violations.push("journal has no records".to_string());
@@ -1053,6 +1121,11 @@ pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
     let mut pending_snapshot: Option<i64> = None;
     let mut prev_u_last: Option<i64> = None;
     let mut session_ended = false;
+    // Reconstruction simulation state: the committed book, present
+    // only while the journal so far reconstructs cleanly.
+    let mut book: Option<OrderBook> = None;
+    let mut prev_depth_time_ms: Option<i64> = None;
+    let mut prev_trade_time_ms: Option<i64> = None;
     for (seq, record) in records.iter().enumerate() {
         if session_ended {
             violations.push(format!(
@@ -1066,6 +1139,9 @@ pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
                 if seq != 0 {
                     violations.push(format!("seq {seq}: session_start is not the first record"));
                 }
+                book = None;
+                prev_depth_time_ms = None;
+                prev_trade_time_ms = None;
             }
             JournalRecord::Snapshot {
                 last_update_id,
@@ -1080,6 +1156,16 @@ pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
                 }
                 check_levels(seq, "bid", bids, &mut violations);
                 check_levels(seq, "ask", asks, &mut violations);
+                let mut cand = OrderBook::new();
+                cand.from_snapshot(bids, asks, *last_update_id);
+                if cand.is_crossed() {
+                    violations.push(format!(
+                        "seq {seq}: snapshot book is crossed (best bid at or above best ask)"
+                    ));
+                    book = None;
+                } else {
+                    book = Some(cand);
+                }
                 pending_snapshot = Some(*last_update_id);
                 prev_u_last = None;
             }
@@ -1093,6 +1179,16 @@ pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
                 if *time_ms < 0 {
                     violations.push(format!("seq {seq}: depth time_ms {time_ms} is negative"));
                 }
+                let mut depth_time_ok = true;
+                if let Some(prev) = prev_depth_time_ms {
+                    if *time_ms < prev {
+                        violations.push(format!(
+                            "seq {seq}: depth time_ms {time_ms} goes backwards from previous depth time_ms {prev}"
+                        ));
+                        depth_time_ok = false;
+                    }
+                }
+                prev_depth_time_ms = Some(prev_depth_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
                 if *u_first < 1 || *u_last < *u_first {
                     violations.push(format!(
                         "seq {seq}: depth update id range [{u_first}, {u_last}] is out of order"
@@ -1120,13 +1216,43 @@ pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
                             u_first - prev - 1
                         ));
                     }
-                    if *u_last < prev {
+                    if *u_last == prev {
+                        violations.push(format!(
+                            "seq {seq}: depth u={u_last} does not advance past previous u={prev} (equal terminal update id)"
+                        ));
+                    } else if *u_last < prev {
                         violations.push(format!(
                             "seq {seq}: depth u={u_last} goes backwards past previous u={prev}"
                         ));
                     }
                 }
                 prev_u_last = Some(prev_u_last.map_or(*u_last, |p| p.max(*u_last)));
+                // Reconstruction simulation on a candidate book: a
+                // diff that would cross the book is a violation and
+                // does not commit. Gap and stale outcomes add no
+                // violation of their own here, because the update-id
+                // checks above already named them; they only end the
+                // simulation until the next snapshot.
+                if depth_time_ok {
+                    if let Some(current) = &book {
+                        let mut cand = current.clone();
+                        match cand.apply_diff(*u_first, *u_last, bids, asks) {
+                            SyncResult::Applied => {
+                                if cand.is_crossed() {
+                                    violations.push(format!(
+                                        "seq {seq}: depth update crosses the book (best bid at or above best ask)"
+                                    ));
+                                    book = None;
+                                } else {
+                                    book = Some(cand);
+                                }
+                            }
+                            SyncResult::Gap | SyncResult::Stale => {
+                                book = None;
+                            }
+                        }
+                    }
+                }
             }
             JournalRecord::Trade {
                 time_ms,
@@ -1137,6 +1263,14 @@ pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
                 if *time_ms < 0 {
                     violations.push(format!("seq {seq}: trade time_ms {time_ms} is negative"));
                 }
+                if let Some(prev) = prev_trade_time_ms {
+                    if *time_ms < prev {
+                        violations.push(format!(
+                            "seq {seq}: trade time_ms {time_ms} goes backwards from previous trade time_ms {prev}"
+                        ));
+                    }
+                }
+                prev_trade_time_ms = Some(prev_trade_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
                 if !price.is_finite() || *price <= 0.0 {
                     violations.push(format!("seq {seq}: trade price {price} is not positive"));
                 }
@@ -1149,6 +1283,9 @@ pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
                     "seq {seq}: journal overflow, {dropped} records were dropped; \
                      the journal is incomplete"
                 ));
+                // Dropped records may have changed the book, so the
+                // simulation cannot trust it past this point.
+                book = None;
             }
             JournalRecord::SessionEnd { records: claimed } => {
                 session_ended = true;
@@ -1413,22 +1550,59 @@ pub fn load_journal_jsonl(path: &Path) -> Result<Vec<JournalRecord>, StorageErro
 /// written by the current recorder journal the bridging updates a
 /// snapshot merge applied, so the first depth record after a snapshot
 /// straddles it and reconstruction matches the recorded session from
-/// the first quote. For journals written before that fix, whose first
-/// depth record starts past the snapshot, the first update after a
-/// snapshot is still accepted as the new baseline (see
-/// `OrderBook::apply_diff_baseline`) so old captures remain readable;
-/// their reconstructed book is wrong until stale levels are
-/// overwritten, and `validate_journal_records` flags them. Any later
-/// gap, stale update, or depth before the first snapshot means the
-/// journal is corrupt and fails here instead of producing a silently
-/// wrong session.
+/// the first quote.
+///
+/// The snapshot join is strict, with no degraded baseline mode: a
+/// first depth record that starts past the snapshot (update ids
+/// missing at the join) is a gap and fails here, exactly as
+/// [`validate_journal_records`] flags it and the typed replay reducer
+/// invalidates on it. Journals written before the bridging updates
+/// were recorded therefore fail reconstruction instead of producing
+/// a silently wrong book. The shared invariants are enforced the
+/// same way everywhere: a crossed snapshot, a depth update that
+/// crosses the book, a stale update (including an equal terminal
+/// update id; a range overlapping the previous range and ending past
+/// it is valid), timestamps going backwards within the depth stream
+/// or within the trade stream, depth before the first snapshot, and
+/// an overflow record (the source is incomplete) all fail here
+/// instead of producing a silently wrong session.
+///
+/// Quotes carry the acquisition segment: segment 0 from the first
+/// snapshot, incremented at each later snapshot, so quotes after a
+/// resync never share a segment with quotes before it.
+/// Snapshot-join policy for journal reconstruction and replay.
+/// Strict is the default everywhere: the first depth update after a
+/// snapshot must straddle it, so missing bridging updates reject.
+/// LegacyDegraded is an explicit opt-in for journals recorded
+/// before bridging updates were journaled; it takes a gapped first
+/// update after a snapshot as the new baseline and can therefore
+/// carry stale levels the missing updates would have deleted. It
+/// never relaxes mid-stream gaps or any other invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JoinMode {
+    #[default]
+    Strict,
+    LegacyDegraded,
+}
+
 pub fn reconstruct_session(
     records: &[JournalRecord],
+) -> Result<(Vec<Trade>, Vec<Quote>), StorageError> {
+    reconstruct_session_with_mode(records, JoinMode::Strict)
+}
+
+pub fn reconstruct_session_with_mode(
+    records: &[JournalRecord],
+    join_mode: JoinMode,
 ) -> Result<(Vec<Trade>, Vec<Quote>), StorageError> {
     use crate::orderbook::{OrderBook, SyncResult};
     let mut book = OrderBook::new();
     let mut synced = false;
-    let mut after_snapshot = false;
+    let mut segment: u32 = 0;
+    let mut snapshots_seen: u64 = 0;
+    let mut just_snapshot = false;
+    let mut prev_depth_time_ms: Option<i64> = None;
+    let mut prev_trade_time_ms: Option<i64> = None;
     let mut trades = Vec::new();
     let mut quotes = Vec::new();
     for (i, record) in records.iter().enumerate() {
@@ -1436,16 +1610,30 @@ pub fn reconstruct_session(
             JournalRecord::SessionStart { .. } => {
                 book = OrderBook::new();
                 synced = false;
-                after_snapshot = false;
+                prev_depth_time_ms = None;
+                prev_trade_time_ms = None;
             }
             JournalRecord::Snapshot {
                 last_update_id,
                 bids,
                 asks,
             } => {
-                book.from_snapshot(bids, asks, *last_update_id);
+                if snapshots_seen > 0 {
+                    segment = segment.saturating_add(1);
+                }
+                snapshots_seen += 1;
+                let mut cand = OrderBook::new();
+                cand.from_snapshot(bids, asks, *last_update_id);
+                if cand.is_crossed() {
+                    return Err(StorageError::InvalidValue {
+                        column: "snapshot".to_string(),
+                        row: i,
+                        reason: "snapshot book is crossed".to_string(),
+                    });
+                }
+                book = cand;
                 synced = true;
-                after_snapshot = true;
+                just_snapshot = true;
             }
             JournalRecord::Depth {
                 time_ms,
@@ -1461,16 +1649,38 @@ pub fn reconstruct_session(
                         reason: "depth update before the first snapshot".to_string(),
                     });
                 }
-                let outcome = book.apply_diff(*u_first, *u_last, bids, asks);
-                let outcome = match outcome {
-                    SyncResult::Gap if after_snapshot => {
-                        book.apply_diff_baseline(*u_first, *u_last, bids, asks)
+                if let Some(prev) = prev_depth_time_ms {
+                    if *time_ms < prev {
+                        return Err(StorageError::InvalidValue {
+                            column: "time_ms".to_string(),
+                            row: i,
+                            reason: format!(
+                                "depth time_ms {time_ms} goes backwards from previous depth time_ms {prev}"
+                            ),
+                        });
                     }
-                    other => other,
+                }
+                prev_depth_time_ms = Some(prev_depth_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
+                // Apply to a candidate first: a diff that would cross
+                // the book must not commit. There is no baseline
+                // retry after a snapshot; a gap at the join rejects.
+                let mut cand = book.clone();
+                let outcome = if join_mode == JoinMode::LegacyDegraded && just_snapshot {
+                    cand.apply_diff_baseline(*u_first, *u_last, bids, asks)
+                } else {
+                    cand.apply_diff(*u_first, *u_last, bids, asks)
                 };
-                after_snapshot = false;
+                just_snapshot = false;
                 match outcome {
                     SyncResult::Applied => {
+                        if cand.is_crossed() {
+                            return Err(StorageError::InvalidValue {
+                                column: "depth".to_string(),
+                                row: i,
+                                reason: "depth update crosses the book".to_string(),
+                            });
+                        }
+                        book = cand;
                         if let Some((bp, bq, ap, aq)) = book.touch() {
                             quotes.push(Quote {
                                 time_ms: *time_ms,
@@ -1478,6 +1688,7 @@ pub fn reconstruct_session(
                                 bid_sz: bq,
                                 ask_px: ap,
                                 ask_sz: aq,
+                                segment,
                             });
                         }
                     }
@@ -1492,7 +1703,11 @@ pub fn reconstruct_session(
                         return Err(StorageError::InvalidValue {
                             column: "u_first".to_string(),
                             row: i,
-                            reason: "depth update skips past the book".to_string(),
+                            reason: format!(
+                                "depth update skips past the book: U={u_first} follows last_update_id {} ({} update ids missing)",
+                                book.last_id,
+                                u_first - book.last_id - 1
+                            ),
                         });
                     }
                 }
@@ -1502,13 +1717,36 @@ pub fn reconstruct_session(
                 price,
                 qty,
                 is_buyer_maker,
-            } => trades.push(Trade {
-                time_ms: *time_ms,
-                price: *price,
-                qty: *qty,
-                is_buyer_maker: *is_buyer_maker,
-            }),
-            JournalRecord::Overflow { .. } | JournalRecord::SessionEnd { .. } => {}
+            } => {
+                if let Some(prev) = prev_trade_time_ms {
+                    if *time_ms < prev {
+                        return Err(StorageError::InvalidValue {
+                            column: "time_ms".to_string(),
+                            row: i,
+                            reason: format!(
+                                "trade time_ms {time_ms} goes backwards from previous trade time_ms {prev}"
+                            ),
+                        });
+                    }
+                }
+                prev_trade_time_ms = Some(prev_trade_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
+                trades.push(Trade {
+                    time_ms: *time_ms,
+                    price: *price,
+                    qty: *qty,
+                    is_buyer_maker: *is_buyer_maker,
+                });
+            }
+            JournalRecord::Overflow { dropped } => {
+                return Err(StorageError::InvalidValue {
+                    column: "kind".to_string(),
+                    row: i,
+                    reason: format!(
+                        "journal overflow, {dropped} records were dropped; the source is incomplete"
+                    ),
+                });
+            }
+            JournalRecord::SessionEnd { .. } => {}
         }
     }
     Ok((trades, quotes))
@@ -2001,6 +2239,228 @@ mod tests {
             "tampered payload must be rejected, got {err}"
         );
         assert!(err.to_string().contains("checksum"), "got {err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // ---- Audit regression fixtures: strict join, shared
+    // invariants, segment persistence, occupied output ----
+
+    fn audit_journal(body: Vec<JournalRecord>) -> Vec<JournalRecord> {
+        let mut records = vec![JournalRecord::SessionStart {
+            symbol: "BTCUSDT".to_string(),
+        }];
+        records.extend(body);
+        let claimed = records.len() as u64;
+        records.push(JournalRecord::SessionEnd { records: claimed });
+        records
+    }
+
+    fn audit_snap(last_update_id: i64, bid: f64, ask: f64) -> JournalRecord {
+        JournalRecord::Snapshot {
+            last_update_id,
+            bids: vec![(bid, 5.0)],
+            asks: vec![(ask, 4.0)],
+        }
+    }
+
+    fn audit_depth(
+        time_ms: i64,
+        u_first: i64,
+        u_last: i64,
+        bids: Vec<(f64, f64)>,
+    ) -> JournalRecord {
+        JournalRecord::Depth {
+            time_ms,
+            u_first,
+            u_last,
+            bids,
+            asks: vec![],
+        }
+    }
+
+    #[test]
+    fn audit_p1_2_strict_snapshot_join_rejected_by_validator_and_reconstruction() {
+        // Snapshot at 100, first depth at 105: update ids 101-104 are
+        // missing at the join. No silent baseline retry anywhere.
+        let records = audit_journal(vec![
+            audit_snap(100, 100.0, 100.1),
+            audit_depth(1_000, 105, 105, vec![(100.0, 6.0)]),
+        ]);
+        let violations = validate_journal_records(&records);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("does not straddle") && v.contains("4 update ids missing")),
+            "violations: {violations:?}"
+        );
+        assert!(
+            reconstruct_session(&records).is_err(),
+            "strict join must reject reconstruction"
+        );
+        // A valid straddling join still works: U=100, u=101 covers
+        // last_update_id + 1 = 101.
+        let ok = audit_journal(vec![
+            audit_snap(100, 100.0, 100.1),
+            audit_depth(1_000, 100, 101, vec![(100.0, 6.0)]),
+        ]);
+        assert!(validate_journal_records(&ok).is_empty());
+        let (_, quotes) = reconstruct_session(&ok).unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].segment, 0);
+    }
+
+    #[test]
+    fn audit_p1_5_shared_invariants_rejected_by_validator_and_reconstruction() {
+        let trade = |time_ms: i64| JournalRecord::Trade {
+            time_ms,
+            price: 100.05,
+            qty: 0.5,
+            is_buyer_maker: false,
+        };
+        let cases: Vec<(&str, Vec<JournalRecord>)> = vec![
+            (
+                "crossed snapshot",
+                vec![
+                    audit_snap(100, 102.0, 101.0),
+                    audit_depth(1_000, 101, 101, vec![(102.0, 6.0)]),
+                ],
+            ),
+            (
+                "crossed diff",
+                vec![
+                    audit_snap(100, 100.0, 102.0),
+                    audit_depth(1_000, 101, 101, vec![(103.0, 6.0)]),
+                ],
+            ),
+            (
+                "equal terminal update id",
+                vec![
+                    audit_snap(100, 100.0, 100.1),
+                    audit_depth(1_000, 101, 102, vec![(100.0, 6.0)]),
+                    audit_depth(1_100, 102, 102, vec![(100.0, 7.0)]),
+                ],
+            ),
+            (
+                "backwards depth timestamp",
+                vec![
+                    audit_snap(100, 100.0, 100.1),
+                    audit_depth(2_000, 101, 101, vec![(100.0, 6.0)]),
+                    audit_depth(1_000, 102, 102, vec![(100.0, 7.0)]),
+                ],
+            ),
+            (
+                "backwards trade timestamp",
+                vec![
+                    audit_snap(100, 100.0, 100.1),
+                    audit_depth(1_000, 101, 101, vec![(100.0, 6.0)]),
+                    trade(2_000),
+                    trade(1_500),
+                ],
+            ),
+        ];
+        for (name, body) in cases {
+            let records = audit_journal(body);
+            let violations = validate_journal_records(&records);
+            assert!(!violations.is_empty(), "{name} must be a violation");
+            assert!(
+                reconstruct_session(&records).is_err(),
+                "{name} must reject reconstruction"
+            );
+        }
+        // A valid overlapping range is accepted by both: 102-103
+        // overlaps 101-102 and ends past it.
+        let ok = audit_journal(vec![
+            audit_snap(100, 100.0, 100.1),
+            audit_depth(1_000, 101, 102, vec![(100.0, 6.0)]),
+            audit_depth(1_100, 102, 103, vec![(100.0, 7.0)]),
+        ]);
+        assert!(
+            validate_journal_records(&ok).is_empty(),
+            "violations: {:?}",
+            validate_journal_records(&ok)
+        );
+        let (_, quotes) = reconstruct_session(&ok).unwrap();
+        assert_eq!(quotes.len(), 2);
+    }
+
+    #[test]
+    fn audit_segment_increments_at_each_snapshot_after_first() {
+        let records = audit_journal(vec![
+            audit_snap(100, 100.0, 100.1),
+            audit_depth(1_000, 101, 101, vec![(100.0, 6.0)]),
+            audit_snap(200, 101.0, 101.1),
+            audit_depth(2_000, 201, 201, vec![(101.0, 6.0)]),
+            audit_snap(300, 102.0, 102.1),
+            audit_depth(3_000, 301, 301, vec![(102.0, 6.0)]),
+        ]);
+        assert!(validate_journal_records(&records).is_empty());
+        let (_, quotes) = reconstruct_session(&records).unwrap();
+        let segments: Vec<u32> = quotes.iter().map(|q| q.segment).collect();
+        assert_eq!(segments, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn audit_segment_parquet_roundtrip_and_legacy_default() {
+        let dir = tmpdir("segment_parquet");
+        let quotes = vec![
+            Quote {
+                time_ms: 1_000,
+                bid_px: 99.9,
+                bid_sz: 5.0,
+                ask_px: 100.1,
+                ask_sz: 5.0,
+                segment: 0,
+            },
+            Quote {
+                time_ms: 2_000,
+                bid_px: 100.4,
+                bid_sz: 4.0,
+                ask_px: 100.6,
+                ask_sz: 3.0,
+                segment: 7,
+            },
+        ];
+        let path = dir.join("quotes.parquet");
+        write_quotes(path.to_str().unwrap(), &quotes).unwrap();
+        assert_eq!(read_quotes(path.to_str().unwrap()).unwrap(), quotes);
+        // A legacy file with no segment column reads as segment 0.
+        let legacy = read_quotes(&valid_quotes_file(&dir)).unwrap();
+        assert!(legacy.iter().all(|q| q.segment == 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn audit_p1_4_journal_sink_refuses_occupied_dir_and_leaves_it_untouched() {
+        let dir = tmpdir("occupied_sink");
+        let jdir = dir.join("journal");
+        let mut sink = JournalFileSink::create(&jdir).unwrap();
+        let mut core = JournalCore::new("sess-first", 8, 2);
+        core.append(JournalRecord::SessionStart {
+            symbol: "BTCUSDT".to_string(),
+        });
+        if let Some(batch) = core.finish() {
+            sink.write_batch(&batch).unwrap();
+        }
+        drop(sink);
+        let seg = jdir.join("seg-000000.parquet");
+        let before = std::fs::read(&seg).unwrap();
+        // A second sink over the same journal directory fails before
+        // modifying anything.
+        let err = match JournalFileSink::create(&jdir) {
+            Ok(_) => panic!("occupied journal directory must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("not empty"), "got {err}");
+        assert_eq!(std::fs::read(&seg).unwrap(), before);
+        let names: Vec<String> = std::fs::read_dir(&jdir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["seg-000000.parquet".to_string()]);
+        // Fresh and existing-but-empty directories are fine.
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(JournalFileSink::create(&empty).is_ok());
+        assert!(JournalFileSink::create(&dir.join("fresh")).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

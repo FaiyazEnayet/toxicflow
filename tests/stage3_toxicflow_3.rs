@@ -90,6 +90,7 @@ fn regenerate() -> (PathBuf, PathBuf, Value) {
             "journal-to-session",
             "experiments/tf7_fixture/journal.jsonl",
             session.to_str().unwrap(),
+            "--allow-legacy-gapped-join",
         ])
         .current_dir(repo_path("."))
         .status()
@@ -617,6 +618,7 @@ fn p3_hand_session() -> (Vec<Quote>, Vec<Trade>) {
     for s in 0..400 {
         let mid = if s < 320 { 100.0 } else { 101.0 };
         quotes.push(Quote {
+            segment: 0,
             time_ms: s * 1000,
             bid_px: mid - 0.05,
             bid_sz: 5.0,

@@ -87,7 +87,7 @@
   }
  },
  "commands": [
-  "cargo run --locked -- journal-to-session experiments/tf7_fixture/journal.jsonl runs/tf7_session",
+  "cargo run --locked -- journal-to-session experiments/tf7_fixture/journal.jsonl runs/tf7_session --allow-legacy-gapped-join",
   "cargo run --locked -- export runs/tf7_session --out runs/tf7_dashboard_data",
   "python3 scripts/dashboard.py --data runs/tf7_dashboard_data --out runs/tf7_dashboard.html"
  ],

@@ -84,7 +84,7 @@
     "speed_fit_ok": false,
     "speed_fit_r_squared": -0.1653174129978814,
     "speed_response_bps_60s": 0.1877827294076455,
-    "tolerance": 1e-9,
+    "tolerance": 1e-09,
     "volume_btc": 47.03383000000034,
     "vpin_max": 0.9580514706116856,
     "vpin_mean": 0.7217884590854191
@@ -131,9 +131,9 @@
         "sha256": "317b1a8245222a6a1792ef910665cbcd6c26d73525b8df6563263860611f1c51"
       },
       {
-        "bytes": 5087,
+        "bytes": 5400,
         "name": "ofi.csv",
-        "sha256": "d27ca947df36f1faace5e418593878a2a8ae405c1e796add36c6b6124af11703"
+        "sha256": "3e1b9ba5f1796b782b8bd6fa0bdcef5a8f15f8b28dfae07a359f4faaa89c5c5f"
       },
       {
         "bytes": 502,
@@ -189,9 +189,9 @@
         "sha256": "5de1a0b757f4258d51b2520aaf3344603f791fd57f321f69b0059b99b546bf11"
       },
       {
-        "bytes": 130151,
+        "bytes": 130467,
         "name": "quotes.parquet",
-        "sha256": "495b7fad604bf1d6132fcbbf8e72f94eae220d7ac4430ff6d5fc7e80106ba831"
+        "sha256": "eb1bc3b104fb2512858b36584ab32e7291a725fe4dfe9abbce0f63dac2c9baa4"
       },
       {
         "bytes": 159,

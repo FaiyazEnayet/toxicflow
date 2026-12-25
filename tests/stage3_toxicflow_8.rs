@@ -41,6 +41,7 @@ fn repo_path(rel: &str) -> PathBuf {
 /// One quote per 10s bar at a scripted mid, constant one-tick spread.
 fn quote(time_ms: i64, mid: f64) -> Quote {
     Quote {
+        segment: 0,
         time_ms,
         bid_px: mid - 0.05,
         bid_sz: 5.0,

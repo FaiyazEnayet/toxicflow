@@ -242,8 +242,8 @@ pub struct CleanStream {
     pub after: Vec<SnapshotData>,
 }
 
-const BID_PRICES: [f64; 3] = [100.0, 99.9, 99.8];
-const ASK_PRICES: [f64; 3] = [100.1, 100.2, 100.3];
+const BID_PRICES: [i64; 3] = [10_000_000_000, 9_990_000_000, 9_980_000_000];
+const ASK_PRICES: [i64; 3] = [10_010_000_000, 10_020_000_000, 10_030_000_000];
 
 /// Build a deterministic clean stream: a gapless in-order sequence of
 /// level updates that never crosses the book. The same seed always
@@ -252,11 +252,19 @@ pub fn build_clean_stream(n_events: usize, seed: u64) -> CleanStream {
     let mut rng = SeededRng::new(seed);
     let snapshot = SnapshotData {
         last_update_id: SNAPSHOT_ID,
-        bids: vec![(100.0, 5.0), (99.9, 3.0), (99.8, 2.0)],
-        asks: vec![(100.1, 4.0), (100.2, 2.0), (100.3, 1.0)],
+        bids: vec![
+            (10_000_000_000, 5.0),
+            (9_990_000_000, 3.0),
+            (9_980_000_000, 2.0),
+        ],
+        asks: vec![
+            (10_010_000_000, 4.0),
+            (10_020_000_000, 2.0),
+            (10_030_000_000, 1.0),
+        ],
     };
     let mut book = OrderBook::new();
-    book.from_snapshot(&snapshot.bids, &snapshot.asks, snapshot.last_update_id);
+    book.from_snapshot_ticks(&snapshot.bids, &snapshot.asks, snapshot.last_update_id);
     let mut events = Vec::with_capacity(n_events);
     let mut after = Vec::with_capacity(n_events);
     for i in 0..n_events {
@@ -277,7 +285,7 @@ pub fn build_clean_stream(n_events: usize, seed: u64) -> CleanStream {
             asks,
         };
         assert_eq!(
-            book.apply_diff(ev.u_first, ev.u_last, &ev.bids, &ev.asks),
+            book.apply_diff_ticks(ev.u_first, ev.u_last, &ev.bids, &ev.asks),
             crate::orderbook::SyncResult::Applied,
             "clean fixture stream must stay gapless"
         );
@@ -287,8 +295,8 @@ pub fn build_clean_stream(n_events: usize, seed: u64) -> CleanStream {
         );
         after.push(SnapshotData {
             last_update_id: book.last_id,
-            bids: book.bid_levels(),
-            asks: book.ask_levels(),
+            bids: book.bid_levels_ticks(),
+            asks: book.ask_levels_ticks(),
         });
         events.push(ev);
     }
@@ -342,12 +350,8 @@ pub fn inject_fault(stream: &CleanStream, spec: FaultSpec) -> Vec<DepthEvent> {
             } else {
                 &stream.after[spec.event_index - 1]
             };
-            let best_ask = pre
-                .asks
-                .iter()
-                .map(|(p, _)| *p)
-                .fold(f64::INFINITY, f64::min);
-            let cross_bid = best_ask + 0.05;
+            let best_ask = pre.asks.iter().map(|(p, _)| *p).fold(i64::MAX, i64::min);
+            let cross_bid = best_ask + 5_000_000;
             delivered[spec.event_index].bids = vec![(cross_bid, 1.0)];
         }
     }
@@ -606,10 +610,10 @@ mod tests {
     fn n6_clean_stream_is_gapless() {
         let stream = build_clean_stream(N_EVENTS, BASE_SEED);
         let mut book = OrderBook::new();
-        book.from_snapshot(&stream.snapshot.bids, &stream.snapshot.asks, SNAPSHOT_ID);
+        book.from_snapshot_ticks(&stream.snapshot.bids, &stream.snapshot.asks, SNAPSHOT_ID);
         for ev in &stream.events {
             assert_eq!(
-                book.apply_diff(ev.u_first, ev.u_last, &ev.bids, &ev.asks),
+                book.apply_diff_ticks(ev.u_first, ev.u_last, &ev.bids, &ev.asks),
                 crate::orderbook::SyncResult::Applied
             );
         }

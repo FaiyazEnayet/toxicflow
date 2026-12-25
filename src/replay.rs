@@ -39,6 +39,18 @@
 //! replay, the engine marks the stretch invalid, logs it, records
 //! the resync interval, and continues from the next snapshot, so the
 //! valid stretches still yield their features with full lineage.
+//! The snapshot join is strict in both reducers, with no degraded
+//! baseline mode: a first depth update that starts past the
+//! snapshot is a sequence gap and invalidates the reducer until the
+//! next snapshot. Crossed snapshots, crossed diffs, stale updates
+//! (including an equal terminal update id), and timestamps going
+//! backwards within the depth or trade stream invalidate it the
+//! same way. An overflow record additionally marks the source
+//! incomplete ([`ReplayOutcome::source_complete`] stays `false`
+//! even after a later snapshot restores book validity), because the
+//! dropped records are unrecoverable. Quotes and features carry the
+//! acquisition segment: segment 0 from the first snapshot,
+//! incremented at each later snapshot.
 
 use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -121,6 +133,11 @@ pub enum InvalidReason {
     StaleUpdate { u_last: i64, book_last_id: i64 },
     /// The book would be crossed.
     CrossedBook,
+    /// Timestamps went backwards within the depth or trade stream.
+    BackwardsTimestamp { previous_ms: i64, found_ms: i64 },
+    /// The journal overflowed and records were dropped: the source
+    /// is incomplete, independent of book sync.
+    IncompleteSource { dropped: u64 },
 }
 
 impl InvalidReason {
@@ -139,6 +156,15 @@ impl InvalidReason {
                 book_last_id,
             } => format!("stale update: u_last {u_last} is older than book last_id {book_last_id}"),
             InvalidReason::CrossedBook => "book is crossed".to_string(),
+            InvalidReason::BackwardsTimestamp {
+                previous_ms,
+                found_ms,
+            } => {
+                format!("timestamp {found_ms} goes backwards from previous timestamp {previous_ms}")
+            }
+            InvalidReason::IncompleteSource { dropped } => {
+                format!("journal overflow: {dropped} records dropped; source is incomplete")
+            }
         }
     }
 }
@@ -367,6 +393,8 @@ impl ExactSizeIterator for LineageIter<'_> {}
 #[derive(Debug, Clone, PartialEq)]
 pub struct TouchFeature {
     pub as_of: ReceiptId,
+    /// Acquisition segment of the book this feature was built from.
+    pub segment: u32,
     pub exchange_ms: i64,
     pub sequence: SequenceId,
     pub bid_px: f64,
@@ -388,6 +416,8 @@ impl TouchFeature {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImbalanceFeature {
     pub as_of: ReceiptId,
+    /// Acquisition segment of the book this feature was built from.
+    pub segment: u32,
     pub exchange_ms: i64,
     pub sequence: SequenceId,
     pub levels: usize,
@@ -433,6 +463,15 @@ pub struct ReplayOutcome {
     pub log: Vec<String>,
     /// Validity at the end of the journal.
     pub validity: Validity,
+    /// False once an overflow record has been seen: records were
+    /// dropped and the source is incomplete. This is independent of
+    /// book sync; a later snapshot can restore `validity` to
+    /// `Valid`, but `source_complete` never returns to `true`.
+    /// Consumers deciding source health must check this field, not
+    /// validity alone.
+    pub source_complete: bool,
+    /// Total records an overflow record reported dropped.
+    pub overflow_dropped: u64,
     /// Features that would have been emitted while invalid. Must stay
     /// zero: the emitter counts instead of emitting.
     pub features_while_invalid: usize,
@@ -444,7 +483,6 @@ pub struct ReplayOutcome {
 pub struct ReplayEngine {
     book: OrderBook,
     synced: bool,
-    after_snapshot: bool,
     validity: Validity,
     /// Shared append-only log of the snapshot seq plus applied
     /// depth seqs since the snapshot, in order. The next feature's
@@ -454,6 +492,14 @@ pub struct ReplayEngine {
     /// citing their own segment's sources.
     lineage_log: Arc<LineageLog>,
     open_resync: Option<(u64, InvalidReason)>,
+    segment: u32,
+    snapshots_seen: u64,
+    prev_depth_time_ms: Option<i64>,
+    prev_trade_time_ms: Option<i64>,
+    source_complete: bool,
+    overflow_dropped: u64,
+    join_mode: crate::storage::JoinMode,
+    just_snapshot: bool,
     touches: Vec<TouchFeature>,
     imbalances: Vec<ImbalanceFeature>,
     trades: Vec<Trade>,
@@ -475,10 +521,17 @@ impl ReplayEngine {
         Self {
             book: OrderBook::new(),
             synced: false,
-            after_snapshot: false,
             validity: Validity::Invalid(InvalidReason::AwaitingSnapshot),
             lineage_log: Arc::new(LineageLog::empty()),
             open_resync: None,
+            segment: 0,
+            snapshots_seen: 0,
+            prev_depth_time_ms: None,
+            prev_trade_time_ms: None,
+            source_complete: true,
+            overflow_dropped: 0,
+            join_mode: crate::storage::JoinMode::Strict,
+            just_snapshot: false,
             touches: Vec::new(),
             imbalances: Vec::new(),
             trades: Vec::new(),
@@ -490,8 +543,32 @@ impl ReplayEngine {
         }
     }
 
+    /// Engine with an explicit snapshot-join policy. Strict is the
+    /// default; LegacyDegraded only for pre-bridging journals.
+    pub fn with_join_mode(join_mode: crate::storage::JoinMode) -> Self {
+        let mut e = Self::new();
+        e.join_mode = join_mode;
+        e
+    }
+
     pub fn validity(&self) -> &Validity {
         &self.validity
+    }
+
+    /// False once an overflow record has been seen. Independent of
+    /// book sync: a snapshot can restore validity, never this.
+    pub fn source_complete(&self) -> bool {
+        self.source_complete
+    }
+
+    /// True once an overflow record has made the source incomplete.
+    pub fn incomplete_source(&self) -> bool {
+        !self.source_complete
+    }
+
+    /// Current acquisition segment id.
+    pub fn segment(&self) -> u32 {
+        self.segment
     }
 
     /// Latest L1 touch feature at or before `seq`, if any.
@@ -537,7 +614,6 @@ impl ReplayEngine {
     fn invalidate(&mut self, seq: u64, reason: InvalidReason) {
         self.validity = Validity::Invalid(reason.clone());
         self.synced = false;
-        self.after_snapshot = false;
         self.open_resync(seq, reason);
     }
 
@@ -548,7 +624,8 @@ impl ReplayEngine {
             JournalRecord::SessionStart { .. } => {
                 self.book = OrderBook::new();
                 self.synced = false;
-                self.after_snapshot = false;
+                self.prev_depth_time_ms = None;
+                self.prev_trade_time_ms = None;
                 self.lineage_log = Arc::new(LineageLog::empty());
                 self.validity = Validity::Invalid(InvalidReason::AwaitingSnapshot);
                 self.open_resync(seq, InvalidReason::AwaitingSnapshot);
@@ -558,6 +635,10 @@ impl ReplayEngine {
                 bids,
                 asks,
             } => {
+                if self.snapshots_seen > 0 {
+                    self.segment = self.segment.saturating_add(1);
+                }
+                self.snapshots_seen += 1;
                 let mut cand = OrderBook::new();
                 cand.from_snapshot(bids, asks, *last_update_id);
                 if cand.is_crossed() {
@@ -566,7 +647,7 @@ impl ReplayEngine {
                 }
                 self.book = cand;
                 self.synced = true;
-                self.after_snapshot = true;
+                self.just_snapshot = true;
                 self.validity = Validity::Valid;
                 self.lineage_log = Arc::new(LineageLog::with_first(seq));
                 self.close_resync(seq);
@@ -578,6 +659,22 @@ impl ReplayEngine {
                 bids,
                 asks,
             } => {
+                if let Some(prev) = self.prev_depth_time_ms {
+                    if *time_ms < prev && self.synced {
+                        self.invalidate(
+                            seq,
+                            InvalidReason::BackwardsTimestamp {
+                                previous_ms: prev,
+                                found_ms: *time_ms,
+                            },
+                        );
+                        return;
+                    }
+                }
+                self.prev_depth_time_ms = Some(
+                    self.prev_depth_time_ms
+                        .map_or(*time_ms, |p| p.max(*time_ms)),
+                );
                 if !self.synced {
                     self.log.push(format!(
                         "L2 unavailable: depth update before first snapshot (seq {seq})"
@@ -590,14 +687,19 @@ impl ReplayEngine {
                     return;
                 }
                 // Apply to a candidate first: a diff that would cross
-                // the book must not commit.
+                // the book must not commit. The snapshot join is
+                // strict: no baseline retry when the first depth
+                // after a snapshot starts past it, so missing update
+                // ids at the join invalidate like any other gap.
                 let mut cand = self.book.clone();
-                let mut outcome = cand.apply_diff(*u_first, *u_last, bids, asks);
-                if outcome == SyncResult::Gap && self.after_snapshot {
-                    cand = self.book.clone();
-                    outcome = cand.apply_diff_baseline(*u_first, *u_last, bids, asks);
-                }
-                self.after_snapshot = false;
+                let outcome = if self.join_mode == crate::storage::JoinMode::LegacyDegraded
+                    && self.just_snapshot
+                {
+                    cand.apply_diff_baseline(*u_first, *u_last, bids, asks)
+                } else {
+                    cand.apply_diff(*u_first, *u_last, bids, asks)
+                };
+                self.just_snapshot = false;
                 match outcome {
                     SyncResult::Applied => {
                         if cand.is_crossed() {
@@ -633,6 +735,30 @@ impl ReplayEngine {
                 qty,
                 is_buyer_maker,
             } => {
+                if let Some(prev) = self.prev_trade_time_ms {
+                    if *time_ms < prev {
+                        self.log.push(format!(
+                            "L2 unavailable: trade timestamp {time_ms} goes backwards from previous trade timestamp {prev} (seq {seq})"
+                        ));
+                        if matches!(
+                            self.validity,
+                            Validity::Valid | Validity::Invalid(InvalidReason::AwaitingSnapshot)
+                        ) {
+                            self.invalidate(
+                                seq,
+                                InvalidReason::BackwardsTimestamp {
+                                    previous_ms: prev,
+                                    found_ms: *time_ms,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                }
+                self.prev_trade_time_ms = Some(
+                    self.prev_trade_time_ms
+                        .map_or(*time_ms, |p| p.max(*time_ms)),
+                );
                 self.trades.push(Trade {
                     time_ms: *time_ms,
                     price: *price,
@@ -641,9 +767,17 @@ impl ReplayEngine {
                 });
             }
             JournalRecord::Overflow { dropped } => {
+                self.source_complete = false;
+                self.overflow_dropped = self.overflow_dropped.saturating_add(*dropped);
                 self.log.push(format!(
-                    "journal overflow: {dropped} records dropped before seq {seq}; lineage after this point is incomplete"
+                    "journal overflow: {dropped} records dropped before seq {seq}; source is incomplete and lineage after this point is incomplete"
                 ));
+                // Dropped records may have changed the book or the
+                // trade stream: invalidate until the next snapshot.
+                // Continuous depth after the overflow does not
+                // restore validity, and even a snapshot restores
+                // only book validity, never source completeness.
+                self.invalidate(seq, InvalidReason::IncompleteSource { dropped: *dropped });
             }
             JournalRecord::SessionEnd { .. } => {}
         }
@@ -665,6 +799,7 @@ impl ReplayEngine {
         let mid = (bp + ap) / 2.0;
         self.touches.push(TouchFeature {
             as_of: ReceiptId(seq),
+            segment: self.segment,
             exchange_ms: time_ms,
             sequence,
             bid_px: bp,
@@ -681,10 +816,12 @@ impl ReplayEngine {
             bid_sz: bq,
             ask_px: ap,
             ask_sz: aq,
+            segment: self.segment,
         });
         if let Some(imb) = self.book.imbalance(IMBALANCE_LEVELS) {
             self.imbalances.push(ImbalanceFeature {
                 as_of: ReceiptId(seq),
+                segment: self.segment,
                 exchange_ms: time_ms,
                 sequence,
                 levels: IMBALANCE_LEVELS,
@@ -715,6 +852,8 @@ impl ReplayEngine {
             resyncs: std::mem::take(&mut self.resyncs),
             log: std::mem::take(&mut self.log),
             validity: self.validity.clone(),
+            source_complete: self.source_complete,
+            overflow_dropped: self.overflow_dropped,
             features_while_invalid: self.features_while_invalid,
             records_applied: self.records_applied,
         };
@@ -725,7 +864,16 @@ impl ReplayEngine {
 
 /// Replay a whole journal in sequence order.
 pub fn replay(records: &[JournalRecord]) -> ReplayOutcome {
-    let mut engine = ReplayEngine::new();
+    replay_with_mode(records, crate::storage::JoinMode::Strict)
+}
+
+/// Replay with an explicit snapshot-join policy; see
+/// `storage::JoinMode`. Strict unless the caller opts in.
+pub fn replay_with_mode(
+    records: &[JournalRecord],
+    join_mode: crate::storage::JoinMode,
+) -> ReplayOutcome {
+    let mut engine = ReplayEngine::with_join_mode(join_mode);
     for (seq, record) in records.iter().enumerate() {
         engine.apply(seq as u64, record);
     }
@@ -764,8 +912,9 @@ pub fn replay_digest(outcome: &ReplayOutcome) -> String {
         h = fnv1a(
             h,
             format!(
-                "touch {} {} {} {} {} {} {} {} lineage:{}:{:016x}\n",
+                "touch {} {} {} {} {} {} {} {} {} lineage:{}:{:016x}\n",
                 f.as_of.0,
+                f.segment,
                 f.exchange_ms,
                 bits(f.bid_px),
                 bits(f.bid_sz),
@@ -811,8 +960,9 @@ pub fn replay_digest(outcome: &ReplayOutcome) -> String {
         h = fnv1a(
             h,
             format!(
-                "quote {} {} {} {} {}\n",
+                "quote {} {} {} {} {} {}\n",
                 q.time_ms,
+                q.segment,
                 bits(q.bid_px),
                 bits(q.bid_sz),
                 bits(q.ask_px),
@@ -821,6 +971,14 @@ pub fn replay_digest(outcome: &ReplayOutcome) -> String {
             .as_bytes(),
         );
     }
+    h = fnv1a(
+        h,
+        format!(
+            "source_complete {} overflow_dropped {}\n",
+            outcome.source_complete, outcome.overflow_dropped
+        )
+        .as_bytes(),
+    );
     for r in &outcome.resyncs {
         h = fnv1a(
             h,
@@ -904,30 +1062,51 @@ mod tests {
     }
 
     #[test]
-    fn a1_baseline_after_snapshot_matches_reference() {
-        // The first depth after a snapshot may start past the snapshot
-        // id: it is the new baseline, exactly as the reference reducer
-        // treats it. Both must agree on trades and quotes.
+    fn audit_p1_2_strict_snapshot_join_invalidates_replay() {
+        // Snapshot at 100, first depth at 105: update ids 101-104 are
+        // missing at the join. The typed reducer invalidates with a
+        // sequence gap and emits nothing; the reference reducer and
+        // the validator reject the same journal. No silent baseline.
         let records = vec![
             JournalRecord::SessionStart {
                 symbol: "BTCUSDT".to_string(),
             },
             snap(100),
-            depth(1_700_000_000_000, 115, 116),
-            JournalRecord::Trade {
-                time_ms: 1_700_000_000_050,
-                price: 100.05,
-                qty: 0.5,
-                is_buyer_maker: true,
-            },
-            JournalRecord::SessionEnd { records: 4 },
+            depth(1_700_000_000_000, 105, 105),
+            JournalRecord::SessionEnd { records: 3 },
         ];
         let out = replay(&records);
-        let (ref_trades, ref_quotes) = crate::storage::reconstruct_session(&records).unwrap();
+        assert!(matches!(
+            out.validity,
+            Validity::Invalid(InvalidReason::SequenceGap {
+                expected_first: 101,
+                found_first: 105
+            })
+        ));
+        assert!(out.quotes.is_empty());
+        assert!(out.touches.is_empty());
+        assert_eq!(out.features_while_invalid, 0);
+        assert!(crate::storage::reconstruct_session(&records).is_err());
+        assert!(!crate::storage::validate_journal_records(&records).is_empty());
+        // A valid straddling join still works and matches the
+        // reference reducer exactly, segment included.
+        let ok = vec![
+            JournalRecord::SessionStart {
+                symbol: "BTCUSDT".to_string(),
+            },
+            snap(100),
+            depth(1_700_000_000_000, 100, 101),
+            JournalRecord::SessionEnd { records: 3 },
+        ];
+        let out = replay(&ok);
+        let (ref_trades, ref_quotes) = crate::storage::reconstruct_session(&ok).unwrap();
         assert_eq!(out.trades, ref_trades);
         assert_eq!(out.quotes, ref_quotes);
         assert_eq!(out.touches.len(), 1);
+        assert_eq!(out.touches[0].segment, 0);
         assert_eq!(out.touches[0].lineage.sources(), vec![1]);
+        assert!(matches!(out.validity, Validity::Valid));
+        assert!(out.source_complete);
     }
 
     #[test]
@@ -951,7 +1130,9 @@ mod tests {
     }
 
     #[test]
-    fn a1_overflow_is_logged_not_silent() {
+    fn audit_p2_9_overflow_invalidates_and_source_stays_incomplete() {
+        // Overflow after the snapshot: the continuous depth update
+        // that follows does not restore validity and emits nothing.
         let records = vec![
             JournalRecord::SessionStart {
                 symbol: "BTCUSDT".to_string(),
@@ -964,8 +1145,33 @@ mod tests {
         let out = replay(&records);
         assert!(out.log.iter().any(|l| l.contains("overflow")));
         assert!(out.log.iter().any(|l| l.contains("seq 2")));
-        assert_eq!(out.touches.len(), 1);
+        assert!(out.touches.is_empty());
+        assert!(out.quotes.is_empty());
+        assert!(matches!(
+            out.validity,
+            Validity::Invalid(InvalidReason::IncompleteSource { dropped: 3 })
+        ));
+        assert!(!out.source_complete);
+        assert_eq!(out.overflow_dropped, 3);
+        // A later snapshot restores book validity and the new segment
+        // emits, but the source stays incomplete forever.
+        let recovered = vec![
+            JournalRecord::SessionStart {
+                symbol: "BTCUSDT".to_string(),
+            },
+            snap(100),
+            JournalRecord::Overflow { dropped: 3 },
+            depth(1_700_000_000_000, 101, 101),
+            snap(101),
+            depth(1_700_000_000_100, 102, 102),
+            JournalRecord::SessionEnd { records: 6 },
+        ];
+        let out = replay(&recovered);
         assert!(matches!(out.validity, Validity::Valid));
+        assert!(!out.source_complete);
+        assert_eq!(out.overflow_dropped, 3);
+        assert_eq!(out.quotes.len(), 1);
+        assert_eq!(out.quotes[0].segment, 1);
     }
 
     #[test]
@@ -986,5 +1192,122 @@ mod tests {
             EventTime::observed(Some(1_700_000_000_000), ReceiptId(2))
         );
         assert_eq!(f.as_of, ReceiptId(2));
+    }
+    #[test]
+    fn audit_p1_5_shared_invariants_invalidate_replay() {
+        let start = || JournalRecord::SessionStart {
+            symbol: "BTCUSDT".to_string(),
+        };
+        let crossed_snap = JournalRecord::Snapshot {
+            last_update_id: 100,
+            bids: vec![(102.0, 5.0)],
+            asks: vec![(101.0, 4.0)],
+        };
+        let wide_snap = JournalRecord::Snapshot {
+            last_update_id: 100,
+            bids: vec![(100.0, 5.0)],
+            asks: vec![(102.0, 4.0)],
+        };
+        let crossing_depth = JournalRecord::Depth {
+            time_ms: 1_700_000_000_000,
+            u_first: 101,
+            u_last: 101,
+            bids: vec![(103.0, 6.0)],
+            asks: vec![],
+        };
+        let trade = |time_ms: i64| JournalRecord::Trade {
+            time_ms,
+            price: 100.05,
+            qty: 0.5,
+            is_buyer_maker: false,
+        };
+        let cases: Vec<(&str, Vec<JournalRecord>)> = vec![
+            (
+                "crossed snapshot",
+                vec![start(), crossed_snap, depth(1_700_000_000_000, 101, 101)],
+            ),
+            ("crossed diff", vec![start(), wide_snap, crossing_depth]),
+            (
+                "equal terminal update id",
+                vec![
+                    start(),
+                    snap(100),
+                    depth(1_700_000_000_000, 101, 102),
+                    depth(1_700_000_000_100, 102, 102),
+                ],
+            ),
+            (
+                "backwards depth timestamp",
+                vec![
+                    start(),
+                    snap(100),
+                    depth(1_700_000_000_100, 101, 101),
+                    depth(1_700_000_000_000, 102, 102),
+                ],
+            ),
+            (
+                "backwards trade timestamp",
+                vec![
+                    start(),
+                    snap(100),
+                    depth(1_700_000_000_000, 101, 101),
+                    trade(1_700_000_000_200),
+                    trade(1_700_000_000_100),
+                ],
+            ),
+        ];
+        for (name, mut records) in cases {
+            let claimed = records.len() as u64;
+            records.push(JournalRecord::SessionEnd { records: claimed });
+            let out = replay(&records);
+            assert!(
+                matches!(out.validity, Validity::Invalid(_)),
+                "{name} must invalidate replay, got {:?}",
+                out.validity
+            );
+            assert_eq!(out.features_while_invalid, 0, "{name}");
+            assert!(
+                crate::storage::reconstruct_session(&records).is_err(),
+                "{name} must reject reconstruction"
+            );
+            assert!(
+                !crate::storage::validate_journal_records(&records).is_empty(),
+                "{name} must be a validation violation"
+            );
+        }
+        // A valid overlapping range stays valid in all three.
+        let ok = vec![
+            start(),
+            snap(100),
+            depth(1_700_000_000_000, 101, 102),
+            depth(1_700_000_000_100, 102, 103),
+            JournalRecord::SessionEnd { records: 4 },
+        ];
+        let out = replay(&ok);
+        assert!(matches!(out.validity, Validity::Valid));
+        assert_eq!(out.quotes.len(), 2);
+        assert!(crate::storage::validate_journal_records(&ok).is_empty());
+    }
+
+    #[test]
+    fn audit_segment_increments_at_recovery_snapshot() {
+        let records = vec![
+            JournalRecord::SessionStart {
+                symbol: "BTCUSDT".to_string(),
+            },
+            snap(100),
+            depth(1_700_000_000_000, 101, 101),
+            // 102 never arrives: gap, then recovery snapshot.
+            depth(1_700_000_000_100, 103, 103),
+            snap(102),
+            depth(1_700_000_000_200, 103, 103),
+            JournalRecord::SessionEnd { records: 6 },
+        ];
+        let out = replay(&records);
+        let quote_segments: Vec<u32> = out.quotes.iter().map(|q| q.segment).collect();
+        assert_eq!(quote_segments, vec![0, 1]);
+        let touch_segments: Vec<u32> = out.touches.iter().map(|f| f.segment).collect();
+        assert_eq!(touch_segments, vec![0, 1]);
+        assert!(matches!(out.validity, Validity::Valid));
     }
 }

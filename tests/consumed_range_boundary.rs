@@ -182,7 +182,7 @@ fn booksync_exact_redelivery_is_duplicate_and_conflict_resyncs() {
         event_ms: 1_700_000_000_000 + u_first,
         u_first,
         u_last,
-        bids: vec![(100.0, qty)],
+        bids: vec![(10_000_000_000, qty)],
         asks: Vec::new(),
     };
 

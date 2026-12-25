@@ -38,8 +38,8 @@ use std::path::Path;
 
 use crate::metrics::bar_status;
 use crate::predict::{
-    build_dataset, load_fold_models, predict_proba, Bar, FoldModelsFile, FOLD_MODELS_SCHEMA,
-    N_FEATURES,
+    build_dataset, load_fold_models, predict_proba, Bar, FoldModelsFile, FEATURE_VERSION,
+    FOLD_MODELS_SCHEMA, N_FEATURES,
 };
 use crate::replay::{replay, InvalidReason, ReplayEngine, Validity};
 use crate::storage::JournalRecord;
@@ -49,6 +49,51 @@ pub const LIVE_REPLAY_TOL: f64 = 1e-8;
 
 /// Default Brier margin above the offline baseline that counts as drift.
 pub const DEFAULT_DRIFT_MARGIN: f64 = 0.05;
+
+/// Feature-frame version the monitor builds rows with
+/// (`predict::build_dataset`). A model saved under any other
+/// version was fitted on different feature semantics and must
+/// never be scored against these rows.
+pub const MONITOR_FEATURE_VERSION: &str = FEATURE_VERSION;
+
+/// Validate the model contract before any scoring: the monitor
+/// bar grid must be the grid the model was fitted on, the model
+/// feature version must be the version the monitor builds, and
+/// the horizon must be positive (a zero horizon matures labels
+/// instantly and is not a prediction). This is the exact check
+/// the CLI must run (through `run_monitor_checked`, which calls
+/// it first) so a mismatched invocation is rejected instead of
+/// silently scoring rows the weights were never fitted on: a
+/// 10,000 ms model under a 1,000 ms monitor, or a model saved
+/// under another feature version, is an error here, never a
+/// report.
+pub fn validate_monitor_contract(model: &ReadOnlyModel, bar_ms: i64) -> Result<(), String> {
+    if bar_ms <= 0 {
+        return Err(format!("monitor bar_ms must be positive, got {bar_ms}"));
+    }
+    if model.bar_ms <= 0 {
+        return Err(format!(
+            "model bar_ms must be positive, got {}",
+            model.bar_ms
+        ));
+    }
+    if bar_ms != model.bar_ms {
+        return Err(format!(
+            "monitor bar_ms {bar_ms} does not match model bar_ms {}",
+            model.bar_ms
+        ));
+    }
+    if model.feature_version != MONITOR_FEATURE_VERSION {
+        return Err(format!(
+            "model feature version {} does not match monitor feature version {}",
+            model.feature_version, MONITOR_FEATURE_VERSION
+        ));
+    }
+    if model.horizon_bars == 0 {
+        return Err("model horizon_bars must be positive, got 0".to_string());
+    }
+    Ok(())
+}
 
 /// Feature values of one dataset row, in `FEATURE_NAMES` order.
 pub fn bar_features(bar: &Bar) -> [f64; N_FEATURES] {
@@ -114,6 +159,12 @@ impl ReadOnlyModel {
             weights: f.weights,
             intercept: f.intercept,
         })
+    }
+
+    /// Validate this model against a monitor bar grid before
+    /// scoring. See `validate_monitor_contract`.
+    pub fn validate_monitor_contract(&self, bar_ms: i64) -> Result<(), String> {
+        validate_monitor_contract(self, bar_ms)
     }
 
     /// Score one raw feature row with the loaded fold's weights.
@@ -221,6 +272,57 @@ impl SourceHealth {
     }
 }
 
+/// Completeness of the journal behind a segment, from the
+/// records themselves. An overflow record means records were
+/// dropped because the sink could not keep up, and a missing,
+/// miscounted, or non-final session-end record means the capture
+/// is incomplete: either way the source is corrupt and the
+/// segment assesses Unreliable, even when depth stayed continuous
+/// and every bar was observed, because the missing records are
+/// exactly what those checks cannot see.
+///
+/// Replay exposes overflow incompleteness itself as
+/// `ReplayOutcome::source_complete` / `overflow_dropped`, and
+/// `run_monitor_checked` consumes that field directly; this
+/// scan additionally covers the session-end completeness that
+/// replay does not expose.
+pub fn source_completeness(records: &[JournalRecord]) -> SourceHealth {
+    let mut session_end: Option<usize> = None;
+    for (seq, record) in records.iter().enumerate() {
+        match record {
+            JournalRecord::Overflow { dropped } => {
+                return SourceHealth::corrupt(format!(
+                    "journal overflow at seq {seq}: {dropped} record(s) dropped; source is incomplete"
+                ));
+            }
+            JournalRecord::SessionEnd { records: claimed } => {
+                if session_end.is_some() {
+                    return SourceHealth::corrupt(format!(
+                        "multiple session_end records (second at seq {seq}); source is incomplete"
+                    ));
+                }
+                if *claimed != seq as u64 {
+                    return SourceHealth::corrupt(format!(
+                        "session_end at seq {seq} claims {claimed} records before it; source is incomplete"
+                    ));
+                }
+                session_end = Some(seq);
+            }
+            _ => {}
+        }
+    }
+    match session_end {
+        None => SourceHealth::corrupt(
+            "journal has no session_end record; source is incomplete".to_string(),
+        ),
+        Some(seq) if seq + 1 != records.len() => SourceHealth::corrupt(format!(
+            "{} record(s) after session_end at seq {seq}; source is incomplete",
+            records.len() - seq - 1
+        )),
+        Some(_) => SourceHealth::healthy(),
+    }
+}
+
 /// Quality verdict for one assessed segment.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QualityState {
@@ -259,6 +361,15 @@ impl Monitor {
             drift_margin,
             matured: Vec::new(),
         }
+    }
+
+    /// Build a monitor only when the model contract matches the
+    /// monitor bar grid (see `validate_monitor_contract`). The
+    /// CLI path uses this through `run_monitor_checked`; `new`
+    /// remains for callers that have already validated.
+    pub fn try_new(model: ReadOnlyModel, drift_margin: f64, bar_ms: i64) -> Result<Self, String> {
+        validate_monitor_contract(&model, bar_ms)?;
+        Ok(Self::new(model, drift_margin))
     }
 
     /// Score one dataset row through the read-only model and register
@@ -341,6 +452,8 @@ pub fn score_prefix_live_vs_replay(
     model: &ReadOnlyModel,
     bar_ms: i64,
 ) -> Option<(f64, f64)> {
+    // No scoring under a mismatched contract.
+    validate_monitor_contract(model, bar_ms).ok()?;
     let mut engine = ReplayEngine::new();
     for (seq, record) in records.iter().enumerate() {
         engine.apply(seq as u64, record);
@@ -435,12 +548,20 @@ pub struct MonitorReport {
 /// with the read-only model while maturing delayed labels, compare
 /// live-prefix scoring against the offline replay on up to 100 fixed
 /// prefixes, and assess the segment. Reads only; places no orders.
-pub fn run_monitor(
+///
+/// The model contract is validated before any scoring: a bar grid
+/// or feature version that does not match the model, or a
+/// non-positive horizon, is rejected with `Err` and nothing is
+/// scored. This is the entry point the CLI must call, propagating
+/// the error, so a mismatched invocation fails instead of
+/// printing a quality verdict computed on the wrong rows.
+pub fn run_monitor_checked(
     records: &[JournalRecord],
     model: &ReadOnlyModel,
     bar_ms: i64,
     drift_margin: f64,
-) -> MonitorReport {
+) -> Result<MonitorReport, String> {
+    validate_monitor_contract(model, bar_ms)?;
     let outcome = replay(records);
     // The resync interval a SessionStart opens while the reducer
     // awaits the first snapshot is the normal start-of-session
@@ -466,6 +587,24 @@ pub fn run_monitor(
         ),
         Validity::Invalid(reason) => (false, format!("replay invalid: {}", reason.describe())),
     };
+    // An incomplete source (journal overflow, missing or
+    // miscounted session end) is corrupt even when depth stayed
+    // continuous and every bar was observed: the dropped records
+    // are invisible to the replay and bar checks below.
+    let completeness = source_completeness(records);
+    let (source_valid, source_reason) = if !outcome.source_complete {
+        (
+            false,
+            format!(
+                "journal overflow: {} record(s) dropped; source is incomplete",
+                outcome.overflow_dropped
+            ),
+        )
+    } else if !completeness.valid {
+        (false, completeness.reason)
+    } else {
+        (source_valid, source_reason)
+    };
     // A gap in the bar grid is broken collection even when the
     // replay engine itself stayed valid.
     let (source_valid, source_reason) = if source_valid {
@@ -485,7 +624,8 @@ pub fn run_monitor(
 
     let rows = build_dataset(&outcome.quotes, &outcome.trades, bar_ms, model.horizon_bars)
         .unwrap_or_default();
-    let mut monitor = Monitor::new(model.clone(), drift_margin);
+    let mut monitor =
+        Monitor::try_new(model.clone(), drift_margin, bar_ms).expect("contract validated at entry");
     for (i, row) in rows.iter().enumerate() {
         monitor.observe_row(i, row);
         monitor.mature_up_to(&rows[..=i]);
@@ -510,7 +650,7 @@ pub fn run_monitor(
         SourceHealth::corrupt(source_reason.clone())
     };
     let state = monitor.assess(&source);
-    MonitorReport {
+    Ok(MonitorReport {
         model_schema: model.schema.clone(),
         feature_version: model.feature_version.clone(),
         dataset_sha256: model.dataset_sha256.clone(),
@@ -525,6 +665,40 @@ pub fn run_monitor(
         state,
         source_valid,
         source_reason,
+    })
+}
+
+/// Legacy infallible wrapper around `run_monitor_checked`, kept
+/// for existing callers. A contract mismatch scores nothing and
+/// reports Unreliable with the rejection as the reason; new
+/// callers (the CLI in particular) must use
+/// `run_monitor_checked` and propagate the error instead.
+pub fn run_monitor(
+    records: &[JournalRecord],
+    model: &ReadOnlyModel,
+    bar_ms: i64,
+    drift_margin: f64,
+) -> MonitorReport {
+    match run_monitor_checked(records, model, bar_ms, drift_margin) {
+        Ok(report) => report,
+        Err(reason) => MonitorReport {
+            model_schema: model.schema.clone(),
+            feature_version: model.feature_version.clone(),
+            dataset_sha256: model.dataset_sha256.clone(),
+            fold: model.fold,
+            n_rows: 0,
+            n_matured: 0,
+            n_pending: 0,
+            brier: None,
+            expected_brier: model.report_brier,
+            max_live_replay_diff: 0.0,
+            n_prefixes_compared: 0,
+            state: QualityState::Unreliable {
+                reason: reason.clone(),
+            },
+            source_valid: false,
+            source_reason: reason,
+        },
     }
 }
 
@@ -841,5 +1015,96 @@ mod tests {
             "got {:?}",
             report.state
         );
+    }
+
+    #[test]
+    fn monitor_contract_rejects_bar_grid_feature_version_and_horizon_mismatch() {
+        // The fitted model is a 10,000 ms, current-feature-version,
+        // horizon-3 model. A 1,000 ms monitor, a model saved under
+        // another feature version, and a zero horizon are each
+        // rejected before scoring, through every entry point.
+        let records = synth_journal(250, false, None);
+        let model = fitted_model();
+        assert_eq!(model.bar_ms, 10_000);
+        assert!(validate_monitor_contract(&model, 10_000).is_ok());
+        assert!(run_monitor_checked(&records, &model, 10_000, 0.05).is_ok());
+
+        let err = run_monitor_checked(&records, &model, 1_000, 0.05)
+            .expect_err("1,000 ms monitor on a 10,000 ms model must be rejected");
+        assert!(err.contains("bar_ms"), "unexpected error: {err}");
+        assert!(Monitor::try_new(model.clone(), 0.05, 1_000).is_err());
+        assert!(score_prefix_live_vs_replay(&records, &model, 1_000).is_none());
+        // The legacy wrapper scores nothing under the mismatch.
+        let legacy = run_monitor(&records, &model, 1_000, 0.05);
+        assert_eq!(legacy.n_rows, 0);
+        assert!(matches!(legacy.state, QualityState::Unreliable { .. }));
+
+        let mut wrong_version = model.clone();
+        wrong_version.feature_version = "v999".to_string();
+        let err = run_monitor_checked(&records, &wrong_version, 10_000, 0.05)
+            .expect_err("mismatched feature version must be rejected");
+        assert!(err.contains("feature version"), "unexpected error: {err}");
+        assert!(wrong_version.validate_monitor_contract(10_000).is_err());
+
+        let mut zero_horizon = model.clone();
+        zero_horizon.horizon_bars = 0;
+        let err = run_monitor_checked(&records, &zero_horizon, 10_000, 0.05)
+            .expect_err("zero horizon must be rejected");
+        assert!(err.contains("horizon"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn overflow_or_incomplete_source_is_unreliable_despite_continuous_depth() {
+        // Continuous depth, a quote in every bar, valid replay:
+        // only the overflow record says records were dropped.
+        // The segment must still assess Unreliable.
+        let model = fitted_model();
+        let mut records = synth_journal(250, false, None);
+        let end = records.pop().expect("session end");
+        let claimed = match end {
+            JournalRecord::SessionEnd { records } => records,
+            other => panic!("expected session end, got {other:?}"),
+        };
+        records.push(JournalRecord::Overflow { dropped: 7 });
+        records.push(JournalRecord::SessionEnd {
+            records: claimed + 1,
+        });
+        let outcome = replay(&records);
+        assert!(!outcome.source_complete);
+        assert_eq!(outcome.overflow_dropped, 7);
+        let status = bar_status(&outcome.quotes, 10_000);
+        assert!(
+            status.iter().all(|s| s.observed),
+            "fixture must have an observed quote in every bar"
+        );
+        assert!(!source_completeness(&records).valid);
+        let report = run_monitor_checked(&records, &model, 10_000, 0.05)
+            .expect("contract matches, so a report is produced");
+        assert!(!report.source_valid);
+        assert!(
+            report.source_reason.contains("overflow"),
+            "reason: {}",
+            report.source_reason
+        );
+        assert!(
+            matches!(report.state, QualityState::Unreliable { .. }),
+            "overflow source must assess Unreliable, got {:?}",
+            report.state
+        );
+
+        // A journal with no session end is an incomplete capture
+        // and is likewise Unreliable, not Healthy.
+        let mut truncated = synth_journal(250, false, None);
+        truncated.pop();
+        assert!(!source_completeness(&truncated).valid);
+        let report = run_monitor_checked(&truncated, &model, 10_000, 0.05)
+            .expect("contract matches, so a report is produced");
+        assert!(!report.source_valid);
+        assert!(
+            report.source_reason.contains("session_end"),
+            "reason: {}",
+            report.source_reason
+        );
+        assert!(matches!(report.state, QualityState::Unreliable { .. }));
     }
 }
