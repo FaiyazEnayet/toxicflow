@@ -15,9 +15,7 @@
   <a href="#run-locally"><img src="https://img.shields.io/badge/Run-Locally-202326?style=for-the-badge&labelColor=17191b" alt="Run Locally"></a>
 </p>
 
-**In plain English:** toxicflow's goal is to record crypto order books and trades accurately, then measure whether buying and selling pressure looks informed or harmful to other traders.
-
-Toxicflow records exchange order flow, reconstructs market state and tests whether liquidity signals carry useful short-horizon information, and traces how the mid-price responds to order-flow shocks over the seconds after they land. Every signal is measured on real exchange data, with its measurement record published alongside it where the underlying recording can be shared; archived sessions whose raw input is not in the repo are labeled archived-not-reproducible below.
+Toxicflow records exchange order flow, reconstructs market state, tests whether liquidity signals carry useful short-horizon information, and traces how the mid-price responds to order-flow shocks over the seconds after they land. It captures crypto order books and trades accurately, then measures whether buying and selling pressure looks informed or harmful to other traders. Every signal is measured on real exchange data, using purged walk-forward evaluation, calibration checks, and baseline comparisons.
 
 
 <p align="center"><a href="https://faiyazenayet.github.io/toxicflow/docs/dashboard.html"><img src="docs/demo.gif?v=overview-20261112" alt="Toxicflow demo"></a></p>
@@ -141,7 +139,7 @@ The rebuilt session reproduces the fixture's recorded numbers: 2,975 trades, 7,2
 
 ## Experiments and reproducibility
 
-Every number in this README traces to one experiment ID. `experiments/evidence/index.json` maps each README section, dashboard figure, and report file to its ID and status.
+Every number in this README traces to one experiment ID. `experiments/evidence/index.json` maps each README section, dashboard figure, and report file to its ID and status. Measurement records are published alongside results whenever the underlying recordings can be shared. Archived sessions whose raw input is not in the repo are labeled archived-not-reproducible in the table below.
 
 | Experiment | Status | What it covers |
 | :--- | :--- | :--- |
