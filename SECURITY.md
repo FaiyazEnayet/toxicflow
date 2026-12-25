@@ -8,7 +8,7 @@ reports are welcome and taken seriously.
 
 | Version | Supported |
 | :--- | :--- |
-| 1.4.x (latest release) | Yes |
+| 1.5.x (latest release) | Yes |
 | Earlier releases | No |
 
 Fixes land on the latest release line. If you are on an older version,

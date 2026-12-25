@@ -1,6 +1,6 @@
 [package]
 name = "toxicflow"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 description = "Order-flow toxicity on free crypto data: VPIN, Kyle's lambda, and order flow imbalance from Binance market data."
 license = "Apache-2.0"
