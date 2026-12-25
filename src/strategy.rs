@@ -910,369 +910,6 @@ pub fn markout_lab(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn synth(n: usize, toxic_half: bool) -> (Vec<Quote>, Vec<Trade>) {
-        let mut quotes = Vec::new();
-        let mut trades = Vec::new();
-        let mut mid = 100.0;
-        let mut s: u64 = 7;
-        let mut rnd = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (s as f64) / (u64::MAX as f64)
-        };
-        for i in 0..n {
-            let t = i as i64 * 1000;
-            // second half: one-sided informed buying pushes price up
-            let informed = toxic_half && i > n / 2;
-            let dir = if informed { 1.0 } else { 0.0 };
-            quotes.push(Quote {
-                time_ms: t,
-                bid_px: mid - 0.05,
-                bid_sz: 5.0,
-                ask_px: mid + 0.05,
-                ask_sz: 5.0,
-            });
-            for k in 0..4 {
-                let buy = rnd() < 0.5 + 0.45 * dir;
-                trades.push(Trade {
-                    time_ms: t + k * 200,
-                    price: mid,
-                    qty: 0.05,
-                    is_buyer_maker: !buy,
-                });
-            }
-            mid += dir * 0.05 + (rnd() - 0.5) * 0.02;
-        }
-        (quotes, trades)
-    }
-
-    #[test]
-    fn gate_avoids_toxic_half() {
-        let (q, t) = synth(600, true);
-        let cfg = MmConfig {
-            vpin_threshold: 0.55,
-            ..MmConfig::default()
-        };
-        let r = run_mm(&q, &t, &cfg).expect("sim failed");
-        assert!(r.seconds_gated > 0, "gate never triggered");
-        // informed buying lifts price: quoting into it loses vs standing down
-        assert!(
-            r.pnl_gated > r.pnl_open,
-            "gated {:.4} should beat open {:.4}",
-            r.pnl_gated,
-            r.pnl_open
-        );
-    }
-
-    #[test]
-    fn no_gate_triggers_on_clean_flow() {
-        let (q, t) = synth(600, false);
-        let cfg = MmConfig {
-            vpin_threshold: 0.95,
-            ..MmConfig::default()
-        };
-        let r = run_mm(&q, &t, &cfg).expect("sim failed");
-        assert_eq!(r.seconds_gated, 0);
-        assert!((r.pnl_gated - r.pnl_open).abs() < 1e-9);
-    }
-
-    fn quote_at(t: i64, bid: f64, ask: f64) -> Quote {
-        Quote {
-            time_ms: t,
-            bid_px: bid,
-            bid_sz: 5.0,
-            ask_px: ask,
-            ask_sz: 5.0,
-        }
-    }
-
-    #[test]
-    fn hand_computed_two_trade_fixture() {
-        // Decision delay, hand-computed: second 0 is never quoted (no prior
-        // quote); second 1 fills at second 0's quote (bid 99 / ask 101),
-        // not at the quote printed inside second 1 (bid 199 / ask 201).
-        // Trade A (second 0) is never filled; trade B (second 1, buyer
-        // takes) sells 0.01 at 101. Mark at the last mid, 110.
-        // E1: calibration seconds are never scored, so this fixture uses
-        // calibration_secs 1 (was 30): with 30 the second-1 fill would fall
-        // inside calibration and never fill. With 1, second 0 stays
-        // unscored and the decision-delay assertion is unchanged.
-        let quotes = vec![
-            quote_at(0, 99.0, 101.0),
-            quote_at(1_200, 199.0, 201.0),
-            quote_at(60_000, 109.0, 111.0),
-        ];
-        let trades = vec![
-            Trade {
-                time_ms: 500,
-                price: 100.0,
-                qty: 0.01,
-                is_buyer_maker: true,
-            },
-            Trade {
-                time_ms: 1_500,
-                price: 100.0,
-                qty: 0.01,
-                is_buyer_maker: false,
-            },
-        ];
-        let cfg = MmConfig {
-            size: 0.01,
-            vpin_threshold: 2.0,
-            calibration_secs: 1,
-            ..MmConfig::default()
-        };
-        let r = run_mm(&quotes, &trades, &cfg).expect("sim failed");
-        assert_eq!(r.seconds, 61);
-        assert_eq!(r.seconds_gated, 0);
-        assert!(
-            (r.inventory_end + 0.01).abs() < 1e-9,
-            "inv {}",
-            r.inventory_end
-        );
-        assert!((r.turnover - 1.0).abs() < 1e-9, "turnover {}", r.turnover);
-        // cash +1.01 from the fill, marked short 0.01 at 110
-        assert!((r.pnl_open + 0.09).abs() < 1e-9, "pnl_open {}", r.pnl_open);
-        assert!(
-            (r.pnl_gated + 0.09).abs() < 1e-9,
-            "pnl_gated {}",
-            r.pnl_gated
-        );
-    }
-
-    #[test]
-    fn appended_future_trades_do_not_change_history() {
-        // Trades appended after the last quote extend no simulated second
-        // and sit outside the calibration window: bucket thresholds,
-        // posted quotes, gate decisions and PnL must be bit-identical.
-        let (q, t) = synth(600, true);
-        let mut t2 = t.clone();
-        for i in 0..2400 {
-            t2.push(Trade {
-                time_ms: 600_000 + i as i64 * 250,
-                price: 120.0,
-                qty: 0.05,
-                is_buyer_maker: i % 2 == 0,
-            });
-        }
-        let cfg = MmConfig {
-            vpin_threshold: 0.55,
-            ..MmConfig::default()
-        };
-        let r1 = run_mm(&q, &t, &cfg).expect("sim failed");
-        let r2 = run_mm(&q, &t2, &cfg).expect("sim failed");
-        assert_eq!(r1.seconds, r2.seconds);
-        assert_eq!(r1.seconds_gated, r2.seconds_gated);
-        assert!(
-            (r1.pnl_open - r2.pnl_open).abs() < 1e-12,
-            "{} vs {}",
-            r1.pnl_open,
-            r2.pnl_open
-        );
-        assert!(
-            (r1.pnl_gated - r2.pnl_gated).abs() < 1e-12,
-            "{} vs {}",
-            r1.pnl_gated,
-            r2.pnl_gated
-        );
-        assert!((r1.turnover - r2.turnover).abs() < 1e-12);
-        assert!((r1.inventory_end - r2.inventory_end).abs() < 1e-12);
-    }
-
-    // E1 (Stage 3): calibration seconds are never scored. The old code
-    // ran the trading loop from second 1 while calib_vol covered the
-    // whole [0, 300) window, so a decision at second 5 depended on
-    // trades up to second 300. These tests fail on that code and pass
-    // once scored decisions start at calibration_secs.
-    fn e1_session() -> (Vec<Quote>, Vec<Trade>) {
-        let mut quotes = Vec::new();
-        for i in 0..=60 {
-            quotes.push(quote_at(i * 1000, 99.0, 101.0));
-        }
-        let trades = vec![
-            Trade {
-                time_ms: 5_000,
-                price: 100.0,
-                qty: 0.01,
-                is_buyer_maker: true,
-            },
-            Trade {
-                time_ms: 40_000,
-                price: 100.0,
-                qty: 0.01,
-                is_buyer_maker: false,
-            },
-        ];
-        (quotes, trades)
-    }
-
-    #[test]
-    fn stage3_toxicflow_1_no_scored_decision_before_calibration_end() {
-        let (q, t) = e1_session();
-        let cfg = MmConfig {
-            size: 0.01,
-            vpin_threshold: 2.0,
-            calibration_secs: 30,
-            ..MmConfig::default()
-        };
-        let r = run_mm(&q, &t, &cfg).expect("sim failed");
-        assert!(
-            r.decisions.iter().all(|d| d.second >= 30),
-            "scored decision inside calibration: {:?}",
-            r.decisions.iter().map(|d| d.second).collect::<Vec<_>>()
-        );
-        assert_eq!(r.seconds_scored, r.decisions.len());
-        // the second-5 fill opportunity sits inside calibration and must
-        // not fill; only the second-40 sale fills (at the 99/101 quote)
-        assert!(
-            (r.inventory_end + 0.01).abs() < 1e-9,
-            "inv {}",
-            r.inventory_end
-        );
-    }
-
-    #[test]
-    fn stage3_toxicflow_1_within_calibration_edit_cannot_change_made_decisions() {
-        // Edit trades at seconds 10..29 (inside calibration, after the
-        // second-5 decision point). Any decision already made before
-        // second 10 must be identical; on the old code the second-5
-        // decision moved because calib_vol covered the edited window.
-        let (q, t) = e1_session();
-        let mut t2 = t.clone();
-        for s in 10..30 {
-            t2.push(Trade {
-                time_ms: s * 1000,
-                price: 100.0,
-                qty: 0.05,
-                is_buyer_maker: false,
-            });
-        }
-        let cfg = MmConfig {
-            size: 0.01,
-            vpin_threshold: 2.0,
-            calibration_secs: 30,
-            ..MmConfig::default()
-        };
-        let r1 = run_mm(&q, &t, &cfg).expect("sim failed");
-        let r2 = run_mm(&q, &t2, &cfg).expect("sim failed");
-        let d1: Vec<_> = r1.decisions.iter().filter(|d| d.second < 10).collect();
-        let d2: Vec<_> = r2.decisions.iter().filter(|d| d.second < 10).collect();
-        assert_eq!(d1.len(), d2.len(), "prefix decision count changed");
-        for (a, b) in d1.iter().zip(d2.iter()) {
-            assert_eq!(a.second, b.second);
-            assert_eq!(a.gated, b.gated);
-            assert!((a.fill_b - b.fill_b).abs() < 1e-12);
-            assert!((a.fill_a - b.fill_a).abs() < 1e-12);
-            assert!(
-                (a.vpin - b.vpin).abs() < 1e-12,
-                "vpin moved at second {}",
-                a.second
-            );
-        }
-    }
-
-    #[test]
-    fn stage3_toxicflow_1_future_suffix_cannot_change_scored_decisions() {
-        let (q, t) = synth(600, true);
-        let mut t2 = t.clone();
-        for i in 0..2400 {
-            t2.push(Trade {
-                time_ms: 600_000 + i as i64 * 250,
-                price: 120.0,
-                qty: 0.05,
-                is_buyer_maker: i % 2 == 0,
-            });
-        }
-        let cfg = MmConfig {
-            vpin_threshold: 0.55,
-            ..MmConfig::default()
-        };
-        let r1 = run_mm(&q, &t, &cfg).expect("sim failed");
-        let r2 = run_mm(&q, &t2, &cfg).expect("sim failed");
-        assert_eq!(r1.decisions.len(), r2.decisions.len());
-        for (a, b) in r1.decisions.iter().zip(r2.decisions.iter()) {
-            assert_eq!(a.second, b.second);
-            assert_eq!(a.time_ms, b.time_ms);
-            // every decision is stamped with inputs strictly before it
-            assert!(
-                a.quote_time_ms < a.time_ms,
-                "quote not strictly before decision"
-            );
-            if let Some(vt) = a.vpin_time_ms {
-                assert!(vt < a.time_ms, "vpin not strictly before decision");
-            }
-            assert_eq!(a.gated, b.gated);
-            assert!((a.fill_b - b.fill_b).abs() < 1e-12);
-            assert!((a.fill_a - b.fill_a).abs() < 1e-12);
-            assert!((a.vpin - b.vpin).abs() < 1e-12);
-        }
-    }
-
-    #[test]
-    fn stage3_toxicflow_1_hand_computed_scored_after_calibration() {
-        // Hand-computed E1 fixture: calibration 30s. The second-5 trade
-        // sits inside calibration and must never fill. The second-31
-        // sale fills at the second-30 quote (bid 109 / ask 111), not at
-        // any quote inside second 31. Mark at the last mid, 110.
-        let quotes = vec![
-            quote_at(0, 99.0, 101.0),
-            quote_at(30_000, 109.0, 111.0),
-            quote_at(60_000, 109.0, 111.0),
-        ];
-        let trades = vec![
-            Trade {
-                time_ms: 5_000,
-                price: 100.0,
-                qty: 0.01,
-                is_buyer_maker: true,
-            },
-            Trade {
-                time_ms: 31_000,
-                price: 110.0,
-                qty: 0.01,
-                is_buyer_maker: false,
-            },
-        ];
-        let cfg = MmConfig {
-            size: 0.01,
-            vpin_threshold: 2.0,
-            calibration_secs: 30,
-            ..MmConfig::default()
-        };
-        let r = run_mm(&quotes, &trades, &cfg).expect("sim failed");
-        assert_eq!(r.seconds, 61);
-        assert!(r.decisions.iter().all(|d| d.second >= 30));
-        let d31 = r
-            .decisions
-            .iter()
-            .find(|d| d.second == 31)
-            .expect("no second-31 decision");
-        assert_eq!(d31.time_ms, 31_000);
-        assert_eq!(d31.quote_time_ms, 30_000);
-        assert!(!d31.gated);
-        assert!((d31.fill_a - 0.01).abs() < 1e-12);
-        assert!((d31.fill_b).abs() < 1e-12);
-        // sell 0.01 at 111 = +1.11 cash, short 0.01 marked at 110 = -1.10
-        assert!(
-            (r.inventory_end + 0.01).abs() < 1e-9,
-            "inv {}",
-            r.inventory_end
-        );
-        assert!((r.turnover - 1.10).abs() < 1e-9, "turnover {}", r.turnover);
-        assert!((r.pnl_open - 0.01).abs() < 1e-9, "pnl_open {}", r.pnl_open);
-        assert!(
-            (r.pnl_gated - 0.01).abs() < 1e-9,
-            "pnl_gated {}",
-            r.pnl_gated
-        );
-        assert_eq!(r.seconds_gated, 0);
-    }
-}
 // TF5 (Stage 3): conservative queue and latency simulation.
 //
 // The market-making demo in `run_mm` fills at the touch: it assumes
@@ -1702,5 +1339,369 @@ pub fn simulate_executions(
         cancelled_before_arrival: states.iter().filter(|s| s.cancelled_before_arrival).count(),
         unfilled_qty: states.iter().map(|s| s.remaining).sum(),
         limitations: REPLAY_LIMITATIONS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synth(n: usize, toxic_half: bool) -> (Vec<Quote>, Vec<Trade>) {
+        let mut quotes = Vec::new();
+        let mut trades = Vec::new();
+        let mut mid = 100.0;
+        let mut s: u64 = 7;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s as f64) / (u64::MAX as f64)
+        };
+        for i in 0..n {
+            let t = i as i64 * 1000;
+            // second half: one-sided informed buying pushes price up
+            let informed = toxic_half && i > n / 2;
+            let dir = if informed { 1.0 } else { 0.0 };
+            quotes.push(Quote {
+                time_ms: t,
+                bid_px: mid - 0.05,
+                bid_sz: 5.0,
+                ask_px: mid + 0.05,
+                ask_sz: 5.0,
+            });
+            for k in 0..4 {
+                let buy = rnd() < 0.5 + 0.45 * dir;
+                trades.push(Trade {
+                    time_ms: t + k * 200,
+                    price: mid,
+                    qty: 0.05,
+                    is_buyer_maker: !buy,
+                });
+            }
+            mid += dir * 0.05 + (rnd() - 0.5) * 0.02;
+        }
+        (quotes, trades)
+    }
+
+    #[test]
+    fn gate_avoids_toxic_half() {
+        let (q, t) = synth(600, true);
+        let cfg = MmConfig {
+            vpin_threshold: 0.55,
+            ..MmConfig::default()
+        };
+        let r = run_mm(&q, &t, &cfg).expect("sim failed");
+        assert!(r.seconds_gated > 0, "gate never triggered");
+        // informed buying lifts price: quoting into it loses vs standing down
+        assert!(
+            r.pnl_gated > r.pnl_open,
+            "gated {:.4} should beat open {:.4}",
+            r.pnl_gated,
+            r.pnl_open
+        );
+    }
+
+    #[test]
+    fn no_gate_triggers_on_clean_flow() {
+        let (q, t) = synth(600, false);
+        let cfg = MmConfig {
+            vpin_threshold: 0.95,
+            ..MmConfig::default()
+        };
+        let r = run_mm(&q, &t, &cfg).expect("sim failed");
+        assert_eq!(r.seconds_gated, 0);
+        assert!((r.pnl_gated - r.pnl_open).abs() < 1e-9);
+    }
+
+    fn quote_at(t: i64, bid: f64, ask: f64) -> Quote {
+        Quote {
+            time_ms: t,
+            bid_px: bid,
+            bid_sz: 5.0,
+            ask_px: ask,
+            ask_sz: 5.0,
+        }
+    }
+
+    #[test]
+    fn hand_computed_two_trade_fixture() {
+        // Decision delay, hand-computed: second 0 is never quoted (no prior
+        // quote); second 1 fills at second 0's quote (bid 99 / ask 101),
+        // not at the quote printed inside second 1 (bid 199 / ask 201).
+        // Trade A (second 0) is never filled; trade B (second 1, buyer
+        // takes) sells 0.01 at 101. Mark at the last mid, 110.
+        // E1: calibration seconds are never scored, so this fixture uses
+        // calibration_secs 1 (was 30): with 30 the second-1 fill would fall
+        // inside calibration and never fill. With 1, second 0 stays
+        // unscored and the decision-delay assertion is unchanged.
+        let quotes = vec![
+            quote_at(0, 99.0, 101.0),
+            quote_at(1_200, 199.0, 201.0),
+            quote_at(60_000, 109.0, 111.0),
+        ];
+        let trades = vec![
+            Trade {
+                time_ms: 500,
+                price: 100.0,
+                qty: 0.01,
+                is_buyer_maker: true,
+            },
+            Trade {
+                time_ms: 1_500,
+                price: 100.0,
+                qty: 0.01,
+                is_buyer_maker: false,
+            },
+        ];
+        let cfg = MmConfig {
+            size: 0.01,
+            vpin_threshold: 2.0,
+            calibration_secs: 1,
+            ..MmConfig::default()
+        };
+        let r = run_mm(&quotes, &trades, &cfg).expect("sim failed");
+        assert_eq!(r.seconds, 61);
+        assert_eq!(r.seconds_gated, 0);
+        assert!(
+            (r.inventory_end + 0.01).abs() < 1e-9,
+            "inv {}",
+            r.inventory_end
+        );
+        assert!((r.turnover - 1.0).abs() < 1e-9, "turnover {}", r.turnover);
+        // cash +1.01 from the fill, marked short 0.01 at 110
+        assert!((r.pnl_open + 0.09).abs() < 1e-9, "pnl_open {}", r.pnl_open);
+        assert!(
+            (r.pnl_gated + 0.09).abs() < 1e-9,
+            "pnl_gated {}",
+            r.pnl_gated
+        );
+    }
+
+    #[test]
+    fn appended_future_trades_do_not_change_history() {
+        // Trades appended after the last quote extend no simulated second
+        // and sit outside the calibration window: bucket thresholds,
+        // posted quotes, gate decisions and PnL must be bit-identical.
+        let (q, t) = synth(600, true);
+        let mut t2 = t.clone();
+        for i in 0..2400 {
+            t2.push(Trade {
+                time_ms: 600_000 + i as i64 * 250,
+                price: 120.0,
+                qty: 0.05,
+                is_buyer_maker: i % 2 == 0,
+            });
+        }
+        let cfg = MmConfig {
+            vpin_threshold: 0.55,
+            ..MmConfig::default()
+        };
+        let r1 = run_mm(&q, &t, &cfg).expect("sim failed");
+        let r2 = run_mm(&q, &t2, &cfg).expect("sim failed");
+        assert_eq!(r1.seconds, r2.seconds);
+        assert_eq!(r1.seconds_gated, r2.seconds_gated);
+        assert!(
+            (r1.pnl_open - r2.pnl_open).abs() < 1e-12,
+            "{} vs {}",
+            r1.pnl_open,
+            r2.pnl_open
+        );
+        assert!(
+            (r1.pnl_gated - r2.pnl_gated).abs() < 1e-12,
+            "{} vs {}",
+            r1.pnl_gated,
+            r2.pnl_gated
+        );
+        assert!((r1.turnover - r2.turnover).abs() < 1e-12);
+        assert!((r1.inventory_end - r2.inventory_end).abs() < 1e-12);
+    }
+
+    // E1 (Stage 3): calibration seconds are never scored. The old code
+    // ran the trading loop from second 1 while calib_vol covered the
+    // whole [0, 300) window, so a decision at second 5 depended on
+    // trades up to second 300. These tests fail on that code and pass
+    // once scored decisions start at calibration_secs.
+    fn e1_session() -> (Vec<Quote>, Vec<Trade>) {
+        let mut quotes = Vec::new();
+        for i in 0..=60 {
+            quotes.push(quote_at(i * 1000, 99.0, 101.0));
+        }
+        let trades = vec![
+            Trade {
+                time_ms: 5_000,
+                price: 100.0,
+                qty: 0.01,
+                is_buyer_maker: true,
+            },
+            Trade {
+                time_ms: 40_000,
+                price: 100.0,
+                qty: 0.01,
+                is_buyer_maker: false,
+            },
+        ];
+        (quotes, trades)
+    }
+
+    #[test]
+    fn stage3_toxicflow_1_no_scored_decision_before_calibration_end() {
+        let (q, t) = e1_session();
+        let cfg = MmConfig {
+            size: 0.01,
+            vpin_threshold: 2.0,
+            calibration_secs: 30,
+            ..MmConfig::default()
+        };
+        let r = run_mm(&q, &t, &cfg).expect("sim failed");
+        assert!(
+            r.decisions.iter().all(|d| d.second >= 30),
+            "scored decision inside calibration: {:?}",
+            r.decisions.iter().map(|d| d.second).collect::<Vec<_>>()
+        );
+        assert_eq!(r.seconds_scored, r.decisions.len());
+        // the second-5 fill opportunity sits inside calibration and must
+        // not fill; only the second-40 sale fills (at the 99/101 quote)
+        assert!(
+            (r.inventory_end + 0.01).abs() < 1e-9,
+            "inv {}",
+            r.inventory_end
+        );
+    }
+
+    #[test]
+    fn stage3_toxicflow_1_within_calibration_edit_cannot_change_made_decisions() {
+        // Edit trades at seconds 10..29 (inside calibration, after the
+        // second-5 decision point). Any decision already made before
+        // second 10 must be identical; on the old code the second-5
+        // decision moved because calib_vol covered the edited window.
+        let (q, t) = e1_session();
+        let mut t2 = t.clone();
+        for s in 10..30 {
+            t2.push(Trade {
+                time_ms: s * 1000,
+                price: 100.0,
+                qty: 0.05,
+                is_buyer_maker: false,
+            });
+        }
+        let cfg = MmConfig {
+            size: 0.01,
+            vpin_threshold: 2.0,
+            calibration_secs: 30,
+            ..MmConfig::default()
+        };
+        let r1 = run_mm(&q, &t, &cfg).expect("sim failed");
+        let r2 = run_mm(&q, &t2, &cfg).expect("sim failed");
+        let d1: Vec<_> = r1.decisions.iter().filter(|d| d.second < 10).collect();
+        let d2: Vec<_> = r2.decisions.iter().filter(|d| d.second < 10).collect();
+        assert_eq!(d1.len(), d2.len(), "prefix decision count changed");
+        for (a, b) in d1.iter().zip(d2.iter()) {
+            assert_eq!(a.second, b.second);
+            assert_eq!(a.gated, b.gated);
+            assert!((a.fill_b - b.fill_b).abs() < 1e-12);
+            assert!((a.fill_a - b.fill_a).abs() < 1e-12);
+            assert!(
+                (a.vpin - b.vpin).abs() < 1e-12,
+                "vpin moved at second {}",
+                a.second
+            );
+        }
+    }
+
+    #[test]
+    fn stage3_toxicflow_1_future_suffix_cannot_change_scored_decisions() {
+        let (q, t) = synth(600, true);
+        let mut t2 = t.clone();
+        for i in 0..2400 {
+            t2.push(Trade {
+                time_ms: 600_000 + i as i64 * 250,
+                price: 120.0,
+                qty: 0.05,
+                is_buyer_maker: i % 2 == 0,
+            });
+        }
+        let cfg = MmConfig {
+            vpin_threshold: 0.55,
+            ..MmConfig::default()
+        };
+        let r1 = run_mm(&q, &t, &cfg).expect("sim failed");
+        let r2 = run_mm(&q, &t2, &cfg).expect("sim failed");
+        assert_eq!(r1.decisions.len(), r2.decisions.len());
+        for (a, b) in r1.decisions.iter().zip(r2.decisions.iter()) {
+            assert_eq!(a.second, b.second);
+            assert_eq!(a.time_ms, b.time_ms);
+            // every decision is stamped with inputs strictly before it
+            assert!(
+                a.quote_time_ms < a.time_ms,
+                "quote not strictly before decision"
+            );
+            if let Some(vt) = a.vpin_time_ms {
+                assert!(vt < a.time_ms, "vpin not strictly before decision");
+            }
+            assert_eq!(a.gated, b.gated);
+            assert!((a.fill_b - b.fill_b).abs() < 1e-12);
+            assert!((a.fill_a - b.fill_a).abs() < 1e-12);
+            assert!((a.vpin - b.vpin).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn stage3_toxicflow_1_hand_computed_scored_after_calibration() {
+        // Hand-computed E1 fixture: calibration 30s. The second-5 trade
+        // sits inside calibration and must never fill. The second-31
+        // sale fills at the second-30 quote (bid 109 / ask 111), not at
+        // any quote inside second 31. Mark at the last mid, 110.
+        let quotes = vec![
+            quote_at(0, 99.0, 101.0),
+            quote_at(30_000, 109.0, 111.0),
+            quote_at(60_000, 109.0, 111.0),
+        ];
+        let trades = vec![
+            Trade {
+                time_ms: 5_000,
+                price: 100.0,
+                qty: 0.01,
+                is_buyer_maker: true,
+            },
+            Trade {
+                time_ms: 31_000,
+                price: 110.0,
+                qty: 0.01,
+                is_buyer_maker: false,
+            },
+        ];
+        let cfg = MmConfig {
+            size: 0.01,
+            vpin_threshold: 2.0,
+            calibration_secs: 30,
+            ..MmConfig::default()
+        };
+        let r = run_mm(&quotes, &trades, &cfg).expect("sim failed");
+        assert_eq!(r.seconds, 61);
+        assert!(r.decisions.iter().all(|d| d.second >= 30));
+        let d31 = r
+            .decisions
+            .iter()
+            .find(|d| d.second == 31)
+            .expect("no second-31 decision");
+        assert_eq!(d31.time_ms, 31_000);
+        assert_eq!(d31.quote_time_ms, 30_000);
+        assert!(!d31.gated);
+        assert!((d31.fill_a - 0.01).abs() < 1e-12);
+        assert!((d31.fill_b).abs() < 1e-12);
+        // sell 0.01 at 111 = +1.11 cash, short 0.01 marked at 110 = -1.10
+        assert!(
+            (r.inventory_end + 0.01).abs() < 1e-9,
+            "inv {}",
+            r.inventory_end
+        );
+        assert!((r.turnover - 1.10).abs() < 1e-9, "turnover {}", r.turnover);
+        assert!((r.pnl_open - 0.01).abs() < 1e-9, "pnl_open {}", r.pnl_open);
+        assert!(
+            (r.pnl_gated - 0.01).abs() < 1e-9,
+            "pnl_gated {}",
+            r.pnl_gated
+        );
+        assert_eq!(r.seconds_gated, 0);
     }
 }
