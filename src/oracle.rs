@@ -691,7 +691,7 @@ impl OracleSync {
             }
         }
         let mut cand = self.book.clone();
-        match cand.apply_diff(ev.u_first, ev.u_last, &ev.bids, &ev.asks) {
+        match cand.apply_diff_ticks(ev.u_first, ev.u_last, &ev.bids, &ev.asks) {
             SyncResult::Applied => {
                 if cand.is_crossed() {
                     return self.gap(ev, "diff would cross the book");
@@ -724,17 +724,29 @@ impl OracleSync {
             }
         }
         let mut cand = OracleBook::new();
-        cand.from_snapshot(&snap.bids, &snap.asks, snap.last_update_id);
+        cand.from_snapshot_ticks(&snap.bids, &snap.asks, snap.last_update_id);
         if cand.is_crossed() {
             return MergeOutcome::Refetch; // a crossed snapshot never syncs
         }
         let mut cand_quotes: Vec<TouchQuote> = Vec::new();
         let mut applied = 0usize;
+        let mut last_applied: Option<&DepthEvent> = None;
         for e in &self.buffer {
             if e.u_last <= snap.last_update_id {
                 continue; // stale: fully covered by the snapshot
             }
-            match cand.apply_diff(e.u_first, e.u_last, &e.bids, &e.asks) {
+            // Mirror the production merge: identical redelivery of
+            // the last applied buffered event is skipped, conflicting
+            // content for the same id range refuses the merge.
+            if let Some(last) = last_applied {
+                if e.u_first == last.u_first && e.u_last == last.u_last {
+                    if e.bids == last.bids && e.asks == last.asks {
+                        continue;
+                    }
+                    return MergeOutcome::Refetch;
+                }
+            }
+            match cand.apply_diff_ticks(e.u_first, e.u_last, &e.bids, &e.asks) {
                 SyncResult::Applied => {
                     // Per-event crossed check, as in the live path:
                     // a sequence that crosses midway and uncrosses
@@ -744,6 +756,7 @@ impl OracleSync {
                         return MergeOutcome::Refetch;
                     }
                     applied += 1;
+                    last_applied = Some(e);
                     if let Some(t) = cand.touch() {
                         cand_quotes.push((e.event_ms, t));
                     }

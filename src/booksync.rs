@@ -8,7 +8,7 @@
 //!
 //! This module is the single implementation:
 //!
-//! - Wire values enter as typed [`DepthEvent`] / [`SnapshotData`] values, validated at parse time (finite prices > 0, quantities >= 0, update ids in range). Invalid input is rejected with a diagnostic; it is never applied as zeros.
+//! - Wire values enter as typed [`DepthEvent`] / [`SnapshotData`] values, validated at parse time (finite prices > 0, quantities >= 0, update ids in range). Prices are exact integer ticks parsed from the wire strings with integer arithmetic only, never through `f64`, so a price exact in decimal lands on its true tick and a price with a ninth decimal place is rejected whole. Invalid input is rejected with a diagnostic; it is never applied as zeros, and no part of a rejected event or snapshot commits.
 //! - Snapshot merges are transactional. The snapshot and the buffered diffs are applied to a candidate book with a candidate quote buffer; both commit only after every buffered event applies cleanly and no intermediate state is crossed, the same per-event rule the live path applies. A failed merge leaves the committed book and the emitted quotes untouched and keeps the buffered events for the next attempt.
 //! - A diff that would cross the synced book is treated as a gap: nothing commits, the machine drops back to syncing, and the event is kept as the head of the resync buffer.
 //! - The buffer is bounded, and every gap or overflow is recorded as an explicit diagnostic instead of failing silently.
@@ -24,41 +24,44 @@ use crate::orderbook::{
 /// recorded as a diagnostic.
 pub const MAX_BUFFERED_EVENTS: usize = 4096;
 
-/// A validated depthUpdate event.
+/// A validated depthUpdate event. Levels are (price ticks,
+/// quantity): the price is the exact 1e-8 integer tick value parsed
+/// from the wire string, so the book applies the price the exchange
+/// sent, not the nearest `f64` to it. Convert ticks back to a
+/// decimal price with `TickFilter::from_ticks` where a float price
+/// is needed for display or journaling.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepthEvent {
     pub event_ms: i64,
     pub u_first: i64,
     pub u_last: i64,
-    pub bids: Vec<(f64, f64)>,
-    pub asks: Vec<(f64, f64)>,
+    pub bids: Vec<(i64, f64)>,
+    pub asks: Vec<(i64, f64)>,
 }
 
-/// A validated REST depth snapshot.
+/// A validated REST depth snapshot. Levels are (price ticks,
+/// quantity), exactly as in [`DepthEvent`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnapshotData {
     pub last_update_id: i64,
-    pub bids: Vec<(f64, f64)>,
-    pub asks: Vec<(f64, f64)>,
+    pub bids: Vec<(i64, f64)>,
+    pub asks: Vec<(i64, f64)>,
 }
 
-/// Parse one price/quantity string pair under the wire rules: both
-/// must parse as finite numbers, the price strictly positive, the
-/// quantity non-negative (zero removes a level, so it is legitimate).
+/// Parse one price/quantity string pair under the wire rules,
+/// exactly: the price must be a plain decimal string converting to
+/// positive integer ticks, the quantity a plain decimal string with
+/// at most eight fractional digits, non-negative (zero removes a
+/// level, so it is legitimate). Returns the price as an `f64`
+/// derived from the exact ticks and the quantity as an `f64`
+/// magnitude, for callers that need float levels. Validation is the
+/// exact integer parser either way, so this entry point cannot be
+/// used to smuggle a ninth decimal place or an off-by-one-tick
+/// price past the wire rules; prefer `parse_level_pair_ticks` where
+/// the ticks themselves are what will be applied.
 pub fn parse_level_pair(price: &str, qty: &str) -> Result<(f64, f64), String> {
-    let p: f64 = price
-        .parse()
-        .map_err(|_| format!("invalid price {price:?}"))?;
-    let q: f64 = qty
-        .parse()
-        .map_err(|_| format!("invalid quantity {qty:?}"))?;
-    if !p.is_finite() || p <= 0.0 {
-        return Err(format!("price {price:?} is not finite and positive"));
-    }
-    if !q.is_finite() || q < 0.0 {
-        return Err(format!("quantity {qty:?} is not finite and non-negative"));
-    }
-    Ok((p, q))
+    let (ticks, q) = parse_level_pair_ticks(price, qty, None)?;
+    Ok((ticks as f64 / 1e8, q))
 }
 
 /// Parse one price/quantity string pair exactly: the price string
@@ -113,9 +116,11 @@ pub fn parse_levels_json_ticks(
     Ok(out)
 }
 
-/// Parse the `b`/`a` level arrays of a depth message. Every entry must
-/// be a [price, quantity] pair of strings; anything else is an error,
-/// not a zero.
+/// Parse the `b`/`a` level arrays of a depth message into float
+/// levels, validating every entry with the exact integer parser
+/// (see `parse_level_pair`). Every entry must be a [price, quantity]
+/// pair of strings; anything else is an error, not a zero. The wire
+/// path itself uses `parse_levels_json_ticks` and keeps the ticks.
 pub fn parse_levels_json(v: &serde_json::Value) -> Result<Vec<(f64, f64)>, String> {
     let arr = v
         .as_array()
@@ -158,12 +163,17 @@ impl DepthEvent {
         // would stamp the quote it produces at time zero and break
         // the recorded session's monotonic timestamps.
         let event_ms = checked_id(v, "E")?;
+        // Whole-event exact validation before the event exists as a
+        // value: every level on both sides converts through the
+        // integer decimal parser, so one bad level rejects the
+        // entire event and nothing from it can commit or advance
+        // the committed update id.
         Ok(Self {
             event_ms,
             u_first,
             u_last,
-            bids: parse_levels_json(&v["b"])?,
-            asks: parse_levels_json(&v["a"])?,
+            bids: parse_levels_json_ticks(&v["b"], None)?,
+            asks: parse_levels_json_ticks(&v["a"], None)?,
         })
     }
 }
@@ -179,8 +189,10 @@ impl SnapshotData {
         if last_update_id < 0 {
             return Err(format!("lastUpdateId {last_update_id} is negative"));
         }
-        let conv = |lv: &[(String, String)]| -> Result<Vec<(f64, f64)>, String> {
-            lv.iter().map(|(p, q)| parse_level_pair(p, q)).collect()
+        let conv = |lv: &[(String, String)]| -> Result<Vec<(i64, f64)>, String> {
+            lv.iter()
+                .map(|(p, q)| parse_level_pair_ticks(p, q, None))
+                .collect()
         };
         Ok(Self {
             last_update_id,
@@ -194,10 +206,31 @@ impl SnapshotData {
         let last_update_id = checked_id(v, "lastUpdateId")?;
         Ok(Self {
             last_update_id,
-            bids: parse_levels_json(&v["bids"])?,
-            asks: parse_levels_json(&v["asks"])?,
+            bids: parse_levels_json_ticks(&v["bids"], None)?,
+            asks: parse_levels_json_ticks(&v["asks"], None)?,
         })
     }
+}
+
+/// True when every level could apply whole: positive price ticks
+/// and a finite, non-negative quantity. Events and snapshots parsed
+/// from the wire always satisfy this; the check exists for values
+/// constructed by hand, so the state machine can refuse a partly
+/// invalid event or snapshot before any of it commits instead of
+/// applying the valid remainder and advancing the update id past
+/// the invalid part.
+fn levels_valid(levels: &[(i64, f64)]) -> bool {
+    levels
+        .iter()
+        .all(|(ticks, qty)| *ticks > 0 && qty.is_finite() && *qty >= 0.0)
+}
+
+fn event_valid(ev: &DepthEvent) -> bool {
+    levels_valid(&ev.bids) && levels_valid(&ev.asks)
+}
+
+fn snapshot_valid(snap: &SnapshotData) -> bool {
+    levels_valid(&snap.bids) && levels_valid(&snap.asks)
 }
 
 /// One committed quote observation: (event time, (bid px, bid sz,
@@ -223,10 +256,14 @@ pub enum DepthOutcome {
     /// Held in the buffer while (re)syncing.
     Buffered,
     /// The event does not continue the committed book (sequence gap,
-    /// an already-consumed id range carrying different content, or a
-    /// diff that would cross the book). Nothing was committed; the
-    /// machine is syncing again with this event as the buffer head,
-    /// and `reason` says which case fired.
+    /// an already-consumed id range carrying different content, a
+    /// diff that would cross the book, or an invalid level).
+    /// Nothing was committed; the machine is syncing again with this
+    /// event as the buffer head, and `reason` says which case fired.
+    /// The invalid-level case is the exception: that event is
+    /// dropped instead of buffered, since no snapshot can make an
+    /// invalid level applicable, and the resync snapshot covers its
+    /// update ids.
     GapResync { reason: String },
 }
 
@@ -293,6 +330,27 @@ impl BookSync {
 
     /// Feed one validated depth event.
     pub fn on_depth(&mut self, ev: DepthEvent) -> DepthOutcome {
+        if !event_valid(&ev) {
+            // A partly invalid event never commits in part and never
+            // advances the committed update id. It also cannot be
+            // buffered for a later merge, since no snapshot makes an
+            // invalid level valid, so it is dropped and the machine
+            // resyncs from a fresh snapshot, which covers the ids
+            // this event would have carried. Buffered events from
+            // before are kept: they are still valid merge input.
+            self.gaps += 1;
+            self.last_gap = Some(format!(
+                "invalid level in depth event (event U={}, u={}, book last_id={})",
+                ev.u_first, ev.u_last, self.book.last_id
+            ));
+            if self.synced {
+                self.synced = false;
+                self.buffer.clear();
+            }
+            return DepthOutcome::GapResync {
+                reason: "invalid level in depth event".to_string(),
+            };
+        }
         if !self.synced {
             self.push_buffer(ev);
             return DepthOutcome::Buffered;
@@ -311,7 +369,7 @@ impl BookSync {
         // Apply to a candidate first: a diff that crosses the book
         // must not commit.
         let mut cand = self.book.clone();
-        match cand.apply_diff(ev.u_first, ev.u_last, &ev.bids, &ev.asks) {
+        match cand.apply_diff_ticks(ev.u_first, ev.u_last, &ev.bids, &ev.asks) {
             SyncResult::Applied => {
                 if cand.is_crossed() {
                     return self.gap(ev, "diff would cross the book");
@@ -360,6 +418,12 @@ impl BookSync {
     ) -> MergeOutcome {
         quotes_out.clear();
         applied_out.clear();
+        // A partly invalid snapshot or buffered event never commits
+        // in part. Wire-parsed values always pass; this refuses
+        // hand-built ones before a candidate book exists.
+        if !snapshot_valid(snap) || !self.buffer.iter().all(event_valid) {
+            return MergeOutcome::Refetch;
+        }
         // The first buffered event not fully covered by the snapshot
         // must continue it: U <= lastUpdateId + 1.
         let first_live = self.buffer.iter().find(|e| e.u_last > snap.last_update_id);
@@ -369,7 +433,7 @@ impl BookSync {
             }
         }
         let mut cand = OrderBook::new();
-        cand.from_snapshot(&snap.bids, &snap.asks, snap.last_update_id);
+        cand.from_snapshot_ticks(&snap.bids, &snap.asks, snap.last_update_id);
         if cand.is_crossed() {
             return MergeOutcome::Refetch; // a crossed snapshot never syncs
         }
@@ -379,7 +443,27 @@ impl BookSync {
             if e.u_last <= snap.last_update_id {
                 continue; // stale: fully covered by the snapshot
             }
-            match cand.apply_diff(e.u_first, e.u_last, &e.bids, &e.asks) {
+            // A redelivery of the most recently applied buffered
+            // event gets the same decision as on the synced path:
+            // identical content is an idempotent duplicate (skipped,
+            // no second quote, not counted as applied), while the
+            // same id range carrying different content conflicts
+            // with the history being committed and refuses the whole
+            // merge. Without this the candidate book classified the
+            // conflicting copy as stale and the merge silently
+            // committed the first copy, a decision the synced path
+            // would never make. Returning here commits nothing: the
+            // candidate book, quotes, and applied list are dropped
+            // and the buffer is retained for a fresher snapshot.
+            if let Some(last) = cand_applied.last() {
+                if e.u_first == last.u_first && e.u_last == last.u_last {
+                    if e.bids == last.bids && e.asks == last.asks {
+                        continue;
+                    }
+                    return MergeOutcome::Refetch;
+                }
+            }
+            match cand.apply_diff_ticks(e.u_first, e.u_last, &e.bids, &e.asks) {
                 SyncResult::Applied => {
                     // The live path refuses a diff that crosses the
                     // book; the merge applies the same rule per
@@ -464,13 +548,32 @@ mod tests {
     }
 
     fn ev(u_first: i64, u_last: i64, bids: &[(f64, f64)], asks: &[(f64, f64)]) -> DepthEvent {
+        // Test fixtures name prices as decimals; the event carries
+        // exact ticks, so convert at the 1e-8 scale. Fixture prices
+        // are small and exact at that scale.
+        let ticks = |levels: &[(f64, f64)]| -> Vec<(i64, f64)> {
+            levels
+                .iter()
+                .map(|(p, q)| ((p * 1e8).round() as i64, *q))
+                .collect()
+        };
         DepthEvent {
             event_ms: 1_700_000_000_000 + u_first,
             u_first,
             u_last,
-            bids: bids.to_vec(),
-            asks: asks.to_vec(),
+            bids: ticks(bids),
+            asks: ticks(asks),
         }
+    }
+
+    /// Audit fixture snapshot: last id 100, bid 100 x 5, ask 102 x 5.
+    fn audit_snap() -> SnapshotData {
+        SnapshotData::from_pairs(
+            100,
+            &[("100".to_string(), "5".to_string())],
+            &[("102".to_string(), "5".to_string())],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -536,5 +639,202 @@ mod tests {
         assert_eq!(s.book().last_id, -1);
         assert_eq!(s.buffered_len(), 2);
         assert!(!s.is_synced());
+    }
+
+    #[test]
+    fn audit_buffered_conflicting_duplicate_refuses_merge() {
+        // Buffer holds [101, 101] bid 100 x 6 and then the same id
+        // range carrying bid 100 x 42, against a snapshot at id 100
+        // (bid 100 x 5, ask 102 x 5). The merge must not silently
+        // commit the first copy: nothing commits, the buffer is
+        // retained, and no quote or applied event is reported.
+        let mut s = BookSync::new();
+        assert_eq!(
+            s.on_depth(ev(101, 101, &[(100.0, 6.0)], &[])),
+            DepthOutcome::Buffered
+        );
+        assert_eq!(
+            s.on_depth(ev(101, 101, &[(100.0, 42.0)], &[])),
+            DepthOutcome::Buffered
+        );
+        let mut q = Vec::new();
+        let mut applied = Vec::new();
+        assert_eq!(
+            s.merge_snapshot_applied(&audit_snap(), &mut q, &mut applied),
+            MergeOutcome::Refetch
+        );
+        assert!(q.is_empty());
+        assert!(applied.is_empty());
+        assert!(!s.is_synced());
+        assert!(s.book().is_empty());
+        assert_eq!(s.book().last_id, -1);
+        assert_eq!(s.buffered_len(), 2);
+    }
+
+    #[test]
+    fn audit_buffered_identical_duplicate_merges_once() {
+        // The identical redelivery is fine: it merges exactly once,
+        // with one quote and one applied event.
+        let mut s = BookSync::new();
+        s.on_depth(ev(101, 101, &[(100.0, 6.0)], &[]));
+        s.on_depth(ev(101, 101, &[(100.0, 6.0)], &[]));
+        let mut q = Vec::new();
+        let mut applied = Vec::new();
+        assert_eq!(
+            s.merge_snapshot_applied(&audit_snap(), &mut q, &mut applied),
+            MergeOutcome::Synced { applied: 1 }
+        );
+        assert_eq!(q.len(), 1);
+        assert_eq!(applied.len(), 1);
+        assert!(s.is_synced());
+        assert_eq!(s.book().best_bid(), Some((100.0, 6.0)));
+        assert_eq!(s.book().best_ask(), Some((102.0, 5.0)));
+        assert_eq!(s.book().last_id, 101);
+    }
+
+    #[test]
+    fn audit_duplicate_decision_same_before_and_after_sync() {
+        // Conflicting duplicate after sync: gap and resync, with
+        // the committed book and update id untouched, matching the
+        // buffered refusal above.
+        let mut s = BookSync::new();
+        s.on_depth(ev(101, 101, &[(100.0, 6.0)], &[]));
+        let mut q = Vec::new();
+        assert_eq!(
+            s.merge_snapshot(&audit_snap(), &mut q),
+            MergeOutcome::Synced { applied: 1 }
+        );
+        match s.on_depth(ev(101, 101, &[(100.0, 42.0)], &[])) {
+            DepthOutcome::GapResync { .. } => {}
+            other => panic!("conflicting duplicate must resync, got {other:?}"),
+        }
+        assert!(!s.is_synced());
+        assert_eq!(s.book().best_bid(), Some((100.0, 6.0)));
+        assert_eq!(s.book().last_id, 101);
+
+        // Identical duplicate after sync: idempotent, matching the
+        // buffered merge-once decision above.
+        let mut s = BookSync::new();
+        s.on_depth(ev(101, 101, &[(100.0, 6.0)], &[]));
+        let mut q = Vec::new();
+        assert_eq!(
+            s.merge_snapshot(&audit_snap(), &mut q),
+            MergeOutcome::Synced { applied: 1 }
+        );
+        assert_eq!(
+            s.on_depth(ev(101, 101, &[(100.0, 6.0)], &[])),
+            DepthOutcome::Duplicate
+        );
+        assert!(s.is_synced());
+        assert_eq!(s.book().best_bid(), Some((100.0, 6.0)));
+        assert_eq!(s.book().last_id, 101);
+    }
+
+    #[test]
+    fn audit_wire_price_parses_to_exact_ticks() {
+        // "87654321.98765432" is 8765432198765432 ticks exactly; the
+        // old f64 route landed one tick low. The whole event,
+        // snapshot included, must carry and commit the exact tick.
+        let payload = serde_json::json!({
+            "E": 1_700_000_000_000i64,
+            "U": 101,
+            "u": 101,
+            "b": [["87654321.98765432", "1.5"]],
+            "a": []
+        });
+        let event = DepthEvent::from_json(&payload).expect("exact price is valid");
+        assert_eq!(event.bids, vec![(8_765_432_198_765_432i64, 1.5)]);
+
+        let mut s = BookSync::new();
+        assert_eq!(s.on_depth(event), DepthOutcome::Buffered);
+        let snap = SnapshotData::from_json(&serde_json::json!({
+            "lastUpdateId": 100,
+            "bids": [["87654321.98765431", "5"]],
+            "asks": [["87654322", "5"]]
+        }))
+        .expect("exact snapshot is valid");
+        assert_eq!(snap.bids[0].0, 8_765_432_198_765_431i64);
+        let mut q = Vec::new();
+        assert_eq!(
+            s.merge_snapshot(&snap, &mut q),
+            MergeOutcome::Synced { applied: 1 }
+        );
+        assert_eq!(
+            s.book().best_bid_ticks(),
+            Some((8_765_432_198_765_432i64, 1.5))
+        );
+        assert_eq!(s.book().last_id, 101);
+    }
+
+    #[test]
+    fn audit_wire_ninth_decimal_rejects_whole_event() {
+        // One level with a ninth decimal place rejects the entire
+        // event at parse time, including its valid levels, so
+        // nothing can commit and the committed update id cannot
+        // advance past it.
+        let mut s = BookSync::new();
+        s.on_depth(ev(101, 101, &[(100.0, 6.0)], &[]));
+        let mut q = Vec::new();
+        assert_eq!(
+            s.merge_snapshot(&audit_snap(), &mut q),
+            MergeOutcome::Synced { applied: 1 }
+        );
+        let payload = serde_json::json!({
+            "E": 1_700_000_000_001i64,
+            "U": 102,
+            "u": 102,
+            "b": [["100", "7"], ["100.000000001", "1"]],
+            "a": [["102", "9"]]
+        });
+        assert!(DepthEvent::from_json(&payload).is_err());
+        // The rejected event never reached the machine: book, id,
+        // and sync state are exactly as before.
+        assert!(s.is_synced());
+        assert_eq!(s.book().best_bid(), Some((100.0, 6.0)));
+        assert_eq!(s.book().best_ask(), Some((102.0, 5.0)));
+        assert_eq!(s.book().last_id, 101);
+
+        // The same price in a snapshot rejects the whole snapshot.
+        assert!(SnapshotData::from_pairs(
+            100,
+            &[("100.000000001".to_string(), "5".to_string())],
+            &[("102".to_string(), "5".to_string())],
+        )
+        .is_err());
+        assert!(SnapshotData::from_json(&serde_json::json!({
+            "lastUpdateId": 100,
+            "bids": [["100.000000001", "5"]],
+            "asks": [["102", "5"]]
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn audit_partly_invalid_event_commits_nothing() {
+        // A hand-built event with one valid and one invalid level:
+        // the valid part must not apply and the update id must not
+        // advance.
+        let mut s = BookSync::new();
+        s.on_depth(ev(101, 101, &[(100.0, 6.0)], &[]));
+        let mut q = Vec::new();
+        assert_eq!(
+            s.merge_snapshot(&audit_snap(), &mut q),
+            MergeOutcome::Synced { applied: 1 }
+        );
+        let bad = DepthEvent {
+            event_ms: 1_700_000_000_001,
+            u_first: 102,
+            u_last: 102,
+            bids: vec![(10_000_000_000, 7.0), (0, 1.0)],
+            asks: vec![(10_200_000_000, 9.0)],
+        };
+        match s.on_depth(bad) {
+            DepthOutcome::GapResync { .. } => {}
+            other => panic!("invalid event must resync, got {other:?}"),
+        }
+        assert_eq!(s.book().best_bid(), Some((100.0, 6.0)));
+        assert_eq!(s.book().best_ask(), Some((102.0, 5.0)));
+        assert_eq!(s.book().last_id, 101);
+        assert_eq!(s.buffered_len(), 0);
     }
 }

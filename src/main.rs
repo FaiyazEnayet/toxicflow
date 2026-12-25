@@ -624,7 +624,7 @@ fn monitor(
     let records = storage::load_journal_jsonl(std::path::Path::new(journal))?;
     let model = online::ReadOnlyModel::from_file(std::path::Path::new(fold_models), fold)
         .map_err(|e| format!("cannot load fold model: {e}"))?;
-    let report = online::run_monitor(&records, &model, bar_ms, drift_margin);
+    let report = online::run_monitor_checked(&records, &model, bar_ms, drift_margin)?;
     let sha12 = report
         .dataset_sha256
         .get(..12)
@@ -684,7 +684,7 @@ fn replay_journal(journal: &str) -> Result<(), Box<dyn Error>> {
     let outcome = replay::replay(&records);
     println!("digest: {}", outcome.digest);
     println!(
-        "replay: {} records, {} touch features, {} imbalance features, {} trades, {} quotes, {} resync intervals, {} features while invalid, validity: {}",
+        "replay: {} records, {} touch features, {} imbalance features, {} trades, {} quotes, {} resync intervals, {} features while invalid, validity: {}, source_complete: {}",
         outcome.records_applied,
         outcome.touches.len(),
         outcome.imbalances.len(),
@@ -696,6 +696,7 @@ fn replay_journal(journal: &str) -> Result<(), Box<dyn Error>> {
             replay::Validity::Valid => "valid".to_string(),
             replay::Validity::Invalid(reason) => format!("invalid: {}", reason.describe()),
         },
+        outcome.source_complete,
     );
     for interval in &outcome.resyncs {
         println!(
@@ -772,6 +773,37 @@ fn journal_to_session(journal: &str, out: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Forward mid return in basis points from bar `i` to bar
+/// `i + horizon_bars`, or NaN when the return would cross a missing
+/// bar. Every bar from `i` through the horizon bar must be
+/// observed: bars with no quotes carry a stale mid forward in the
+/// OFI bar grid, and a return measured across them would present a
+/// move that happened during an outage (or across a segment
+/// boundary, which `bar_status` also marks unobserved) as if it
+/// were the horizon return of bar `i`. The dashboard drops NaN
+/// forward returns, so a missing stretch contributes no point.
+fn forward_return_bps(
+    mids: &[f64],
+    observed: &[bool],
+    i: usize,
+    horizon_bars: usize,
+) -> f64 {
+    let Some(end) = i.checked_add(horizon_bars) else {
+        return f64::NAN;
+    };
+    if end >= mids.len() || end >= observed.len() {
+        return f64::NAN;
+    }
+    if !observed[i..=end].iter().all(|&o| o) {
+        return f64::NAN;
+    }
+    let (from, to) = (mids[i], mids[end]);
+    if !from.is_finite() || !to.is_finite() || from == 0.0 {
+        return f64::NAN;
+    }
+    (to / from - 1.0) * 1e4
+}
+
 fn export_session(
     dir: &str,
     out: &str,
@@ -830,10 +862,32 @@ fn export_session(
             .collect::<Vec<_>>(),
     )?;
 
-    // OFI bars with forward 30s mid returns (for the OFI-vs-return plot)
+    // OFI bars with forward 30s mid returns (for the OFI-vs-return plot).
+    // A forward return is NaN whenever any bar it spans was not
+    // observed, so it never crosses a missing stretch; the observed
+    // and segment columns let the dashboard apply the same mask.
     let ev = ofi_events(&quotes);
     let ob = ofi_bars(&quotes, &ev, 10_000)?;
     let t0 = ob[0].0;
+    let status = toxicflow::metrics::bar_status(&quotes, 10_000);
+    let observed: Vec<bool> = (0..ob.len())
+        .map(|i| status.get(i).map(|b| b.observed).unwrap_or(false))
+        .collect();
+    let mids: Vec<f64> = ob.iter().map(|b| b.2).collect();
+    let mut bar_segment = vec![0u32; ob.len()];
+    for q in &quotes {
+        let idx = ((q.time_ms - t0) / 10_000) as usize;
+        if idx < bar_segment.len() {
+            bar_segment[idx] = q.segment;
+        }
+    }
+    // Missing bars report the segment they were carried from; the
+    // observed flag, not the segment, is what masks their returns.
+    for i in 1..bar_segment.len() {
+        if !observed[i] {
+            bar_segment[i] = bar_segment[i - 1];
+        }
+    }
     let mut signed = vec![0.0; ob.len()];
     for t in &trades {
         // A trade before the first OFI bar saturates into bucket 0.
@@ -844,18 +898,22 @@ fn export_session(
     }
     write_csv(
         &format!("{out}/ofi.csv"),
-        "time_ms,ofi,mid,spread,imbalance,signed_vol,fwd_ret_bps",
+        "time_ms,ofi,mid,spread,imbalance,signed_vol,fwd_ret_bps,observed,segment",
         &ob.iter()
             .enumerate()
             .map(|(i, b)| {
-                let fwd = if i + 3 < ob.len() {
-                    (ob[i + 3].2 / b.2 - 1.0) * 1e4
-                } else {
-                    f64::NAN
-                };
+                let fwd = forward_return_bps(&mids, &observed, i, 3);
                 format!(
-                    "{},{:.4},{:.2},{:.4},{:+.4},{:.4},{}",
-                    b.0, b.1, b.2, b.3, b.4, signed[i], fwd
+                    "{},{:.4},{:.2},{:.4},{:+.4},{:.4},{},{},{}",
+                    b.0,
+                    b.1,
+                    b.2,
+                    b.3,
+                    b.4,
+                    signed[i],
+                    fwd,
+                    observed[i] as u8,
+                    bar_segment[i]
                 )
             })
             .collect::<Vec<_>>(),
@@ -1306,6 +1364,7 @@ mod tests {
                 bid_sz: 5.0 + rnd().abs(),
                 ask_px: mid + 0.05,
                 ask_sz: 5.0 + rnd().abs(),
+                segment: 0,
             });
             for k in 0..4 {
                 trades.push(Trade {
@@ -1342,7 +1401,9 @@ mod tests {
         assert!(kyle.lines().count() > 2, "kyle.csv has no data rows");
 
         let ofi = std::fs::read_to_string(out.join("ofi.csv")).unwrap();
-        assert!(ofi.starts_with("time_ms,ofi,mid,spread,imbalance,signed_vol,fwd_ret_bps\n"));
+        assert!(ofi.starts_with(
+            "time_ms,ofi,mid,spread,imbalance,signed_vol,fwd_ret_bps,observed,segment\n"
+        ));
         assert!(ofi.lines().count() > 40, "ofi.csv too short");
 
         let speed_csv = std::fs::read_to_string(out.join("speed.csv")).unwrap();
@@ -1430,6 +1491,7 @@ mod tests {
                 bid_sz: 5.0,
                 ask_px: 100.1,
                 ask_sz: 5.0,
+                segment: 0,
             });
             trades.push(Trade {
                 time_ms: t + 10,
@@ -1452,6 +1514,24 @@ mod tests {
                 false, false, false, false, // 11..=14
             ]
         );
+    }
+
+    #[test]
+    fn audit_p2_4_forward_return_never_crosses_missing_bars() {
+        // Bar 0 mid 100, bars 1-2 missing (carried mid), bar 3 mid
+        // 101: the 3-bar forward return of bar 0 crosses the missing
+        // stretch and must be absent, not +100 bps.
+        let mids = [100.0, 100.0, 100.0, 101.0];
+        let observed = [true, false, false, true];
+        assert!(forward_return_bps(&mids, &observed, 0, 3).is_nan());
+        // A missing endpoint or a missing origin is absent too.
+        assert!(forward_return_bps(&mids, &[true, true, true, false], 0, 3).is_nan());
+        assert!(forward_return_bps(&mids, &[false, true, true, true], 0, 3).is_nan());
+        // Fully observed control: 100 to 101 over 3 bars is +100 bps.
+        let fwd = forward_return_bps(&mids, &[true, true, true, true], 0, 3);
+        assert!((fwd - 100.0).abs() < 1e-9, "fwd {fwd}");
+        // Past the end of the grid there is no forward return.
+        assert!(forward_return_bps(&mids, &[true; 4], 1, 3).is_nan());
     }
 
     #[test]

@@ -27,6 +27,7 @@ fn synth_session(n_secs: usize) -> (Vec<Quote>, Vec<Trade>) {
         let t = i as i64 * 1000;
         let toxic = i > n_secs / 2;
         quotes.push(Quote {
+            segment: 0,
             time_ms: t,
             bid_px: mid - 0.05,
             bid_sz: 5.0,

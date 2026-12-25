@@ -255,6 +255,33 @@ impl std::fmt::Display for DatasetError {
 
 impl std::error::Error for DatasetError {}
 
+/// Checked bar index of `time_ms` on the grid starting at `t0`:
+/// `Some(idx)` only when the timestamp falls inside one of the `n`
+/// bars `[t0 + idx*bar_ms, t0 + (idx+1)*bar_ms)`. A timestamp
+/// before `t0` is `None`, never bar 0: the unchecked form
+/// `((time_ms - t0) / bar_ms) as usize` maps every time in
+/// `(t0 - bar_ms, t0)` to 0 because integer division truncates
+/// toward zero, silently attributing a pre-session trade to the
+/// first bar. Every dataset builder (primary, P1, P2, P3) places
+/// trades through this one helper so the boundary rule cannot
+/// drift between frames; the primary builder additionally turns a
+/// pre-start trade into a typed error, the others exclude it.
+fn checked_bar_index(time_ms: i64, t0: i64, bar_ms: i64, n: usize) -> Option<usize> {
+    if bar_ms <= 0 {
+        return None;
+    }
+    let offset = time_ms.checked_sub(t0)?;
+    if offset < 0 {
+        return None;
+    }
+    let idx = (offset / bar_ms) as usize;
+    if idx < n {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
 /// Build the feature/target frame. Thin data (fewer than 40 bars)
 /// yields `Ok` with no rows. Returns `Err` on an invalid bar grid
 /// (see `BarError`), a zero prediction horizon, non-monotonic trades,
@@ -310,8 +337,7 @@ pub fn build_dataset(
                 bar_start: t0,
             });
         }
-        let idx = (offset / bar_ms) as usize;
-        if idx < n {
+        if let Some(idx) = checked_bar_index(t.time_ms, t0, bar_ms, n) {
             signed[idx] += t.signed_qty();
         }
     }
@@ -528,8 +554,9 @@ pub fn build_p2_dataset(
     let mut signed = vec![0.0; n];
     let mut trade_counts = vec![0usize; n];
     for t in trades {
-        let idx = ((t.time_ms - t0) / bar_ms) as usize;
-        if idx < n {
+        // Checked placement: a trade before the first bar start is
+        // excluded, never folded into bar 0 (see checked_bar_index).
+        if let Some(idx) = checked_bar_index(t.time_ms, t0, bar_ms, n) {
             signed[idx] += t.signed_qty();
             trade_counts[idx] += 1;
         }
@@ -2859,9 +2886,11 @@ pub fn p3_tertile(x: f64, cut1: f64, cut2: f64) -> usize {
 /// is thin (fewer than 40 bars). Rows start at bar 29 so every
 /// trailing 30-bar window is full, share `build_dataset`'s gap
 /// censoring, and additionally require a full 20-bucket VPIN window
-/// completed before the bar close, plus a defined VPIN 3 bars
-/// earlier for the lag column. The first five columns reproduce
-/// `build_dataset` bit-identically on shared rows.
+/// completed before the bar close inside the same uninterrupted
+/// run as the bar (see the bucket-provenance note in the body),
+/// plus a defined VPIN 3 bars earlier for the lag column under the
+/// same rule. The first five columns reproduce `build_dataset`
+/// bit-identically on shared rows.
 pub fn build_p3_dataset(
     quotes: &[Quote],
     trades: &[Trade],
@@ -2892,8 +2921,9 @@ pub fn build_p3_dataset(
     let mut signed = vec![0.0; n];
     let mut trade_counts = vec![0usize; n];
     for t in trades {
-        let idx = ((t.time_ms - t0) / bar_ms) as usize;
-        if idx < n {
+        // Checked placement: a trade before the first bar start is
+        // excluded, never folded into bar 0 (see checked_bar_index).
+        if let Some(idx) = checked_bar_index(t.time_ms, t0, bar_ms, n) {
             signed[idx] += t.signed_qty();
             trade_counts[idx] += 1;
         }
@@ -2910,25 +2940,84 @@ pub fn build_p3_dataset(
     let signed_flow_w = trailing_sum(&signed, P2_FLOW_WINDOW_BARS);
     let realized_vol = trailing_realized_vol(&mids, P2_TRAIL_WINDOW_BARS);
 
-    // VPIN alignment: buckets of the frozen volume, in time order.
-    // `vpin` returns one entry per completed bucket; entry k holds
-    // the mean imbalance over the last P3_VPIN_WINDOW buckets once
-    // k + 1 reaches the window. A bar's VPIN is the entry of the
-    // last bucket completed strictly before the bar close, and is
-    // defined only once a full window has completed, so no row ever
-    // reads a bucket that completes after its close.
-    let buckets = volume_buckets_sized(trades, P3_BUCKET_VOL_BTC);
-    let vp = vpin(&buckets, P3_VPIN_WINDOW);
-    let vpin_at = |bar_end: i64| -> Option<f64> {
-        let k = vp.partition_point(|(t, _)| *t < bar_end);
-        if k >= P3_VPIN_WINDOW {
-            Some(vp[k - 1].1)
-        } else {
-            None
+    let status = crate::metrics::bar_status(quotes, bar_ms);
+
+    // VPIN alignment with bucket provenance. Buckets of the frozen
+    // volume, in time order; `vpin` returns one entry per completed
+    // bucket, entry k holding the mean imbalance over the last
+    // P3_VPIN_WINDOW buckets once k + 1 reaches the window. A bar's
+    // VPIN is the entry of the last bucket completed strictly
+    // before the bar close, defined only once a full window has
+    // completed, so no row ever reads a bucket that completes after
+    // its close.
+    //
+    // Provenance (recovery safety): the window must be
+    // uninterrupted eligible history. A run boundary opens at the
+    // first observed bar after an unobserved stretch and at every
+    // quote segment change. Trades are bucketed separately per
+    // run, so a partial bucket filled before an outage is
+    // discarded instead of being completed by post-recovery trades,
+    // trades inside unobserved bars and outside the bar grid never
+    // enter a bucket, and `vpin_at` only accepts a window whose
+    // buckets all completed inside the bar's own run. Without this,
+    // 20 pre-outage buckets would resurface as the VPIN of rows
+    // 30-plus bars after recovery even when post-recovery volume
+    // has not completed a single new bucket, and flipping pre-gap
+    // trade signs would move post-gap features. The lag column
+    // goes through the same `vpin_at`, so it inherits the rule.
+    // On continuous segment-0 data there are no boundaries and one
+    // run holds every in-grid trade in its original order, so the
+    // buckets and VPIN values are exactly the frozen ones.
+    let mut boundaries: Vec<i64> = Vec::new();
+    if status.len() == n {
+        for i in 1..n {
+            if status[i].observed && !status[i - 1].observed {
+                boundaries.push(bars[i].0);
+            }
         }
+    }
+    for w in quotes.windows(2) {
+        if w[1].segment != w[0].segment {
+            boundaries.push(w[1].time_ms);
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    // Run index of a timestamp: the number of boundaries at or
+    // before it. A trade exactly at a boundary belongs to the new
+    // run; a bar is judged by its last instant (bar_end - 1), so a
+    // boundary exactly at the bar close belongs to the next bar.
+    let run_of = |time_ms: i64| boundaries.partition_point(|b| *b <= time_ms);
+    let mut trades_by_run: Vec<Vec<Trade>> = vec![Vec::new(); boundaries.len() + 1];
+    for t in trades {
+        if let Some(idx) = checked_bar_index(t.time_ms, t0, bar_ms, n) {
+            if status.len() == n && !status[idx].observed {
+                continue;
+            }
+            trades_by_run[run_of(t.time_ms)].push(*t);
+        }
+    }
+    // (bucket end, VPIN value, run, buckets completed in that run)
+    let mut vp: Vec<(i64, f64, usize, usize)> = Vec::new();
+    for (run, run_trades) in trades_by_run.iter().enumerate() {
+        let buckets = volume_buckets_sized(run_trades, P3_BUCKET_VOL_BTC);
+        for (k, (end, value)) in vpin(&buckets, P3_VPIN_WINDOW).into_iter().enumerate() {
+            vp.push((end, value, run, k + 1));
+        }
+    }
+    vp.sort_by_key(|e| e.0);
+    let vpin_at = |bar_end: i64| -> Option<f64> {
+        let run = run_of(bar_end - 1);
+        // The latest bucket of this run completed before the bar
+        // close carries the window; if it is not yet a full window
+        // of this run, no earlier bucket of the run is either.
+        vp.iter()
+            .rev()
+            .find(|(end, _, r, _)| *end < bar_end && *r == run)
+            .filter(|(_, _, _, count)| *count >= P3_VPIN_WINDOW)
+            .map(|(_, value, _, _)| *value)
     };
 
-    let status = crate::metrics::bar_status(quotes, bar_ms);
     let mut out = Vec::new();
     for i in 0..n {
         if i < P2_TRAIL_WINDOW_BARS - 1 || i + horizon >= n || ofi_s[i].is_nan() || sp_s[i].is_nan()
@@ -3738,8 +3827,9 @@ pub fn build_p1_dataset(
     let t0 = bars[0].0;
     let mut signed = vec![0.0; n];
     for t in trades {
-        let idx = ((t.time_ms - t0) / bar_ms) as usize;
-        if idx < n {
+        // Checked placement: a trade before the first bar start is
+        // excluded, never folded into bar 0 (see checked_bar_index).
+        if let Some(idx) = checked_bar_index(t.time_ms, t0, bar_ms, n) {
             signed[idx] += t.signed_qty();
         }
     }
@@ -4222,6 +4312,7 @@ mod tests {
                 bid_sz: bq.max(0.5),
                 ask_px: mid + 0.05,
                 ask_sz: aq.max(0.5),
+                segment: 0,
             });
             mid += drift + rnd() * 0.01;
             // a trade each second, direction follows drift when predictable
@@ -4279,6 +4370,7 @@ mod tests {
                 bid_sz: 5.0,
                 ask_px: 100.05,
                 ask_sz: 5.0,
+                segment: 0,
             })
             .collect();
         let ds = build_p1_dataset(&quotes, &[], 10_000, P1_DEFAULT_CONFIG, 10);
@@ -4328,6 +4420,7 @@ mod tests {
                     bid_sz: 6.0,
                     ask_px: mid + 0.05,
                     ask_sz: 4.0,
+                    segment: 0,
                 }
             })
             .collect();
@@ -4338,6 +4431,7 @@ mod tests {
             bid_sz: 2.0,
             ask_px: 120.05,
             ask_sz: 8.0,
+            segment: 0,
         });
         let trades: Vec<Trade> = Vec::new();
         let ds_prefix = build_dataset(&prefix, &trades, 10_000, 2).expect("valid fixture");
@@ -4451,6 +4545,7 @@ mod tests {
                     bid_sz: 4.0 + 3.0 * rnd(),
                     ask_px: ask,
                     ask_sz: 4.0 + 3.0 * rnd(),
+                    segment: 0,
                 }
             })
             .collect()
@@ -4600,6 +4695,7 @@ mod tests {
                 bid_sz: 5.0,
                 ask_px: level + 0.05,
                 ask_sz: 5.0,
+                segment: 0,
             });
             trades.push(Trade {
                 time_ms: k * 10_000 + 100,
@@ -4618,6 +4714,7 @@ mod tests {
                 bid_sz: 5.0,
                 ask_px: level + 0.05,
                 ask_sz: 5.0,
+                segment: 0,
             });
             trades.push(Trade {
                 time_ms: t + 100,
@@ -5609,6 +5706,7 @@ mod tests {
             bid_sz: bq,
             ask_px: mid + 0.05,
             ask_sz: aq,
+            segment: 0,
         }
     }
 
@@ -5794,6 +5892,7 @@ mod tests {
                 bid_sz: 5.0,
                 ask_px: 100.0,
                 ask_sz: 5.0,
+                segment: 0,
             })
             .collect();
         let ds_locked = build_p2_dataset(&locked, &[], 10_000, 3);
@@ -6129,6 +6228,191 @@ mod tests {
                     c.id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn predict_checked_bar_index_rejects_pre_start_trade_in_all_frames() {
+        // Shared boundary rule: t0 - 1 is outside the grid (never
+        // bar 0), t0 and t0 + bar - 1 are bar 0, t0 + bar is bar 1.
+        let t0 = 1_000_000i64;
+        let bar_ms = 10_000i64;
+        assert_eq!(checked_bar_index(t0 - 1, t0, bar_ms, 120), None);
+        assert_eq!(checked_bar_index(t0 - bar_ms, t0, bar_ms, 120), None);
+        assert_eq!(checked_bar_index(t0, t0, bar_ms, 120), Some(0));
+        assert_eq!(checked_bar_index(t0 + bar_ms - 1, t0, bar_ms, 120), Some(0));
+        assert_eq!(checked_bar_index(t0 + bar_ms, t0, bar_ms, 120), Some(1));
+
+        // Integration: a large sell trade 1 ms before the first bar
+        // must not move any P1, P2, or P3 row (the unchecked cast
+        // folded it into bar 0, shifting trade rates and VPIN
+        // buckets), and the primary builder rejects it outright.
+        let quotes: Vec<Quote> = (0..120i64)
+            .map(|i| p2_q(t0 + i * bar_ms, 100.0 + (i % 7) as f64 * 0.01, 5.0, 5.0))
+            .collect();
+        let trades: Vec<Trade> = (0..120i64)
+            .map(|i| Trade {
+                time_ms: t0 + i * bar_ms + 100,
+                price: 100.0,
+                qty: 10.0,
+                is_buyer_maker: false,
+            })
+            .collect();
+        let mut with_pre = vec![Trade {
+            time_ms: t0 - 1,
+            price: 100.0,
+            qty: 1_000.0,
+            is_buyer_maker: true,
+        }];
+        with_pre.extend_from_slice(&trades);
+
+        assert!(matches!(
+            build_dataset(&quotes, &with_pre, bar_ms, 3),
+            Err(DatasetError::TradeBeforeStart { .. })
+        ));
+
+        let p1 = build_p1_dataset(&quotes, &trades, bar_ms, P1_DEFAULT_CONFIG, 10);
+        let p1_pre = build_p1_dataset(&quotes, &with_pre, bar_ms, P1_DEFAULT_CONFIG, 10);
+        assert!(!p1.rows.is_empty());
+        assert_eq!(p1.rows.len(), p1_pre.rows.len());
+        assert_eq!(p1.counts, p1_pre.counts);
+        for (a, b) in p1.rows.iter().zip(p1_pre.rows.iter()) {
+            assert_eq!(a.decision_time_ms, b.decision_time_ms);
+            for j in 0..N_FEATURES {
+                assert_eq!(a.features[j].to_bits(), b.features[j].to_bits());
+            }
+        }
+
+        let p2 = build_p2_dataset(&quotes, &trades, bar_ms, 3);
+        let p2_pre = build_p2_dataset(&quotes, &with_pre, bar_ms, 3);
+        assert!(!p2.is_empty());
+        assert_eq!(p2.len(), p2_pre.len());
+        for (a, b) in p2.iter().zip(p2_pre.iter()) {
+            assert_eq!(a.time_ms, b.time_ms);
+            for j in 0..P2_N_FEATURES {
+                assert_eq!(a.features[j].to_bits(), b.features[j].to_bits());
+            }
+        }
+
+        let p3 = build_p3_dataset(&quotes, &trades, bar_ms, 3);
+        let p3_pre = build_p3_dataset(&quotes, &with_pre, bar_ms, 3);
+        assert!(!p3.is_empty(), "fixture must yield P3 rows");
+        assert_eq!(p3.len(), p3_pre.len());
+        for (a, b) in p3.iter().zip(p3_pre.iter()) {
+            assert_eq!(a.time_ms, b.time_ms);
+            for j in 0..P3_N_FEATURES {
+                assert_eq!(a.features[j].to_bits(), b.features[j].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn p3_vpin_never_resurfaces_pre_outage_buckets_after_recovery() {
+        // Pre-outage bars 0..80 complete exactly 20 VPIN buckets
+        // (7.5 per bar for 40 bars at the frozen 15.0 bucket
+        // volume), bars 80..90 are missing, and the post-recovery
+        // run starts at bar 90 in segment 1 (the boundary bar
+        // itself is unobserved). Post-recovery volume through
+        // bar 125, 35 bars after recovery, is too thin to complete
+        // even one new bucket, so once the 30-bar observation
+        // gate clears (bar 120) the only
+        // completed window in existence is still the pre-outage
+        // one: it must not resurface, in either VPIN column. Rows
+        // resume only after 20 buckets complete inside the
+        // post-recovery run (bar 168, once the lag column also has
+        // a full post-recovery window), and their VPIN values must
+        // not depend on pre-gap trade signs.
+        let bar_ms = 10_000i64;
+        let build = |pre_mixed: bool| {
+            let mut quotes = Vec::new();
+            for i in 0..180i64 {
+                if (80..90).contains(&i) {
+                    continue;
+                }
+                let mut q = p2_q(i * bar_ms, 100.0 + (i % 7) as f64 * 0.01, 5.0, 5.0);
+                q.segment = if i < 80 { 0 } else { 1 };
+                quotes.push(q);
+            }
+            let mut trades = Vec::new();
+            for i in 0..180i64 {
+                if (80..90).contains(&i) {
+                    continue;
+                }
+                if i < 40 && pre_mixed {
+                    for maker in [false, true] {
+                        trades.push(Trade {
+                            time_ms: i * bar_ms + 100,
+                            price: 100.0,
+                            qty: 3.75,
+                            is_buyer_maker: maker,
+                        });
+                    }
+                } else {
+                    let qty = if i < 40 || i >= 126 {
+                        7.5
+                    } else {
+                        0.1
+                    };
+                    trades.push(Trade {
+                        time_ms: i * bar_ms + 100,
+                        price: 100.0,
+                        qty,
+                        is_buyer_maker: false,
+                    });
+                }
+            }
+            build_p3_dataset(&quotes, &trades, bar_ms, 3)
+        };
+        let all_buy = build(false);
+        let mixed = build(true);
+
+        // Sanity: pre-outage VPIN really does differ between the
+        // two sign patterns (1.0 all-buy, 0.0 balanced).
+        let pre_buy: Vec<&P3Bar> = all_buy.iter().filter(|r| r.time_ms < 800_000).collect();
+        let pre_mixed: Vec<&P3Bar> = mixed.iter().filter(|r| r.time_ms < 800_000).collect();
+        assert!(!pre_buy.is_empty() && !pre_mixed.is_empty());
+        assert!(pre_buy.iter().all(|r| (r.features[15] - 1.0).abs() < 1e-12));
+        assert!(pre_mixed.iter().all(|r| r.features[15].abs() < 1e-12));
+
+        for rows in [&all_buy, &mixed] {
+            // No row from recovery (bar 90) until the first full
+            // post-recovery window plus its lag (bar 168), even
+            // though the observation gate clears at bar 120 and
+            // bar 125 is 35 bars after recovery.
+            assert!(
+                rows.iter()
+                    .all(|r| !(900_000..1_680_000).contains(&r.time_ms)),
+                "pre-outage VPIN resurfaced after recovery: {:?}",
+                rows.iter()
+                    .filter(|r| (900_000..1_680_000).contains(&r.time_ms))
+                    .map(|r| r.time_ms)
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                rows.iter().any(|r| r.time_ms == 1_680_000),
+                "rows must resume once 20 post-recovery buckets complete"
+            );
+        }
+
+        // Post-recovery eligibility and values are identical under
+        // both pre-gap sign patterns.
+        let post_buy: Vec<&P3Bar> = all_buy.iter().filter(|r| r.time_ms >= 900_000).collect();
+        let post_mixed: Vec<&P3Bar> = mixed.iter().filter(|r| r.time_ms >= 900_000).collect();
+        assert!(!post_buy.is_empty());
+        assert_eq!(post_buy.len(), post_mixed.len());
+        for (a, b) in post_buy.iter().zip(post_mixed.iter()) {
+            assert_eq!(a.time_ms, b.time_ms);
+            for j in 0..P3_N_FEATURES {
+                assert_eq!(
+                    a.features[j].to_bits(),
+                    b.features[j].to_bits(),
+                    "feature {} at {} depends on pre-gap signs",
+                    P3_FEATURE_NAMES[j],
+                    a.time_ms
+                );
+            }
+            assert!((a.features[15] - 1.0).abs() < 1e-12);
+            assert!((a.features[16] - 1.0).abs() < 1e-12);
         }
     }
 }

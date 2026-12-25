@@ -15,7 +15,7 @@
   <a href="#run-locally"><img src="https://img.shields.io/badge/Run-Locally-202326?style=for-the-badge&labelColor=17191b" alt="Run Locally"></a>
 </p>
 
-Toxicflow records exchange order flow, reconstructs market state and tests whether liquidity signals carry useful short-horizon information, and traces how the mid-price responds to order-flow shocks over the seconds after they land. Every signal is measured on real exchange data, with the full measurement record published alongside it.
+Toxicflow records exchange order flow, reconstructs market state and tests whether liquidity signals carry useful short-horizon information, and traces how the mid-price responds to order-flow shocks over the seconds after they land. Every signal is measured on real exchange data, with its measurement record published alongside it where the underlying recording can be shared; archived sessions whose raw input is not in the repo are labeled archived-not-reproducible below.
 
 
 <p align="center"><a href="https://faiyazenayet.github.io/toxicflow/docs/dashboard.html"><img src="docs/demo.gif?v=overview-20261112" alt="Toxicflow demo"></a></p>
@@ -78,7 +78,7 @@ The predictor uses a purged walk-forward protocol, so future labels do not overl
 
 ![Walk-forward predictor accuracy against the majority-class baseline](docs/results.png?v=confirmation-results-20261112)
 
-The recorded session's predictor result sits close to the baseline, and toxicity gating does not improve the toy PnL. The session's contribution is the evaluation and diagnostic tooling itself: purged walk-forward scoring, calibration and response estimation, each reported with its full measurement record.
+The recorded session's predictor result sits close to the baseline, and toxicity gating does not improve the toy PnL. The session's contribution is the evaluation and diagnostic tooling itself: purged walk-forward scoring, calibration and response estimation, each reported with its measurement record, subject to the archived-data limits below.
 
 ## Direction confirmation
 
@@ -162,7 +162,7 @@ Archived means published as measured, not reproducible from the repo: live marke
 - The recorded session set is the evidence base, and conclusions are stated at the scale the sessions support.
 - The response analysis is scoped to six sessions from one venue and one symbol, an observational estimand (order flow and prices from the same quote stream, no identified news), the main session's fully-observed segments topping out at 1,799 bars, which sets the longest checkable horizon at 1500 seconds, and innovation projections that condition on past OFI only, not on the wider market state. A November 2026 campaign extends the evidence base with twenty 4-hour BTCUSDT sessions (plus twenty exploratory ETHUSDT sessions, reported separately): all twenty pass the data-quality gate with no unobserved bars, the extended ladder reaches 1800 seconds with 0 of 20 fits reporting a tau, and the campaign report is `docs/info_speed_report_20x4h.json`. Headline bootstrap coverage is validated across a simulation grid and sits at clean-session levels with one named exception: the configuration with a planted tau of 30 seconds and a jump term, read at h = 0 on 3,600-bar gap sessions, covered at 0.76 against 0.87 on matched clean sessions and a 95% nominal level, and that configuration is labelled unreliable in the report. Extended-ladder intervals are scoped to session structures where they are coverage-validated: in validation, segmented extended resample pools covered at only 0.21 to 0.50 at 900 seconds against the 95% nominal level (single-segment sessions 0.92 to 0.98), so interval reporting on that ladder applies to single-segment session structures; the pool-size floor is a degeneracy screen, not a coverage guarantee.
 - VPIN is calibrated by bucket volume and measures flow imbalance; identifying informed traders is a separate question outside its scope.
-- The fill model is scoped to price and gating; queue position, latency and fees sit outside it. Missing-quote gaps are handled by censoring every window that touches an unobserved bar.
+- The fill model is scoped to price and gating; queue position, latency and fees sit outside it. Missing-quote gaps are handled by censoring windows that touch an unobserved bar in the primary fixed-clock paths; alternative event and volume clocks use segment-aware masks, and descriptive dashboard and hazard paths apply their own documented gap rules.
 
 ## License
 

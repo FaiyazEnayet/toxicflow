@@ -64,7 +64,7 @@ use crate::booksync::{
 };
 use crate::metrics::{Quote, Trade};
 use crate::orderbook::OrderBook;
-use crate::storage::{self, JournalCore, JournalRecord, JournalSink, StorageError};
+use crate::storage::{self, JournalBatch, JournalCore, JournalRecord, JournalSink, StorageError};
 
 const WS_HOST: &str = "wss://data-stream.binance.vision";
 const REST_HOST: &str = "https://data-api.binance.vision";
@@ -95,14 +95,7 @@ impl Snapshot {
         if self.last_update_id < 0 {
             return Err(format!("lastUpdateId {} is negative", self.last_update_id));
         }
-        let conv = |lv: &[(String, String)]| -> Result<Vec<(f64, f64)>, String> {
-            lv.iter().map(parse_pair).collect()
-        };
-        Ok(SnapshotData {
-            last_update_id: self.last_update_id,
-            bids: conv(&self.bids)?,
-            asks: conv(&self.asks)?,
-        })
+        SnapshotData::from_pairs(self.last_update_id, &self.bids, &self.asks)
     }
 }
 
@@ -110,6 +103,15 @@ impl Snapshot {
 /// error. (The previous implementation silently substituted 0.0.)
 fn parse_pair(v: &(String, String)) -> Result<(f64, f64), String> {
     parse_level_pair(&v.0, &v.1)
+}
+
+/// Journal records keep f64 prices for format compatibility; exact
+/// tick levels convert back at the journal boundary. Normal prices
+/// round-trip exactly; extreme magnitudes beyond f64 integer
+/// precision can shift by a tick on replay, a documented journal
+/// format limit.
+fn levels_to_f64(levels: &[(i64, f64)]) -> Vec<(f64, f64)> {
+    levels.iter().map(|(t, q)| (*t as f64 / 1e8, *q)).collect()
 }
 
 /// Strict level-array parsing: any malformed level fails the whole
@@ -150,6 +152,17 @@ pub struct Session {
     quotes: Vec<Quote>,
     resyncs: u32,
     journal: JournalCore,
+    /// Acquisition segment carried by emitted quotes: 0 for the
+    /// first synced book, incremented on each later successful
+    /// snapshot merge (each resync or recovery).
+    segment: u32,
+    ever_synced: bool,
+    session_end_appended: bool,
+    journal_finished: bool,
+    /// Final partial journal batch, retained until the sink accepts
+    /// it so a failed finalization can be retried without losing
+    /// or duplicating any record.
+    journal_tail: Option<JournalBatch>,
 }
 
 impl Default for Session {
@@ -168,6 +181,11 @@ impl Session {
             quotes: Vec::new(),
             resyncs: 0,
             journal: JournalCore::new("unstarted", JOURNAL_BATCH_SIZE, JOURNAL_MAX_PENDING),
+            segment: 0,
+            ever_synced: false,
+            session_end_appended: false,
+            journal_finished: false,
+            journal_tail: None,
         }
     }
 
@@ -178,6 +196,11 @@ impl Session {
     /// record for each later applied update, and a trade record for
     /// each recorded trade. A failed merge journals nothing.
     pub fn begin_journal(&mut self, session_id: &str, symbol: &str) {
+        self.segment = 0;
+        self.ever_synced = false;
+        self.session_end_appended = false;
+        self.journal_finished = false;
+        self.journal_tail = None;
         self.journal = JournalCore::new(session_id, JOURNAL_BATCH_SIZE, JOURNAL_MAX_PENDING);
         self.journal.append(JournalRecord::SessionStart {
             symbol: symbol.to_string(),
@@ -190,18 +213,42 @@ impl Session {
     }
 
     /// Write the session-end record and flush the journal tail.
+    ///
+    /// Failure cannot produce a successful recording and loses
+    /// nothing: the session-end record is appended once, completed
+    /// batches a failing sink refuses stay queued (see
+    /// `storage::pump_journal`), and the final partial batch is
+    /// retained in the session until the sink accepts it. Retrying
+    /// after a failure therefore writes every record exactly once,
+    /// in order. Only a fully written journal returns `Ok`.
     pub fn finish_journal(&mut self, sink: &mut dyn JournalSink) -> Result<(), StorageError> {
-        let records = self.journal.stored_records();
-        self.journal.append(JournalRecord::SessionEnd { records });
-        storage::pump_journal(&mut self.journal, sink)?;
-        let core = std::mem::replace(
-            &mut self.journal,
-            JournalCore::new("unstarted", JOURNAL_BATCH_SIZE, JOURNAL_MAX_PENDING),
-        );
-        if let Some(batch) = core.finish() {
-            sink.write_batch(&batch)?;
+        if self.journal_finished {
+            return Ok(());
         }
+        if !self.session_end_appended {
+            let records = self.journal.stored_records();
+            self.journal.append(JournalRecord::SessionEnd { records });
+            self.session_end_appended = true;
+        }
+        storage::pump_journal(&mut self.journal, sink)?;
+        if self.journal_tail.is_none() {
+            let core = std::mem::replace(
+                &mut self.journal,
+                JournalCore::new("unstarted", JOURNAL_BATCH_SIZE, JOURNAL_MAX_PENDING),
+            );
+            self.journal_tail = core.finish();
+        }
+        if let Some(batch) = &self.journal_tail {
+            sink.write_batch(batch)?;
+        }
+        self.journal_tail = None;
+        self.journal_finished = true;
         Ok(())
+    }
+
+    /// Current acquisition segment id carried by emitted quotes.
+    pub fn segment(&self) -> u32 {
+        self.segment
     }
 
     pub fn is_synced(&self) -> bool {
@@ -228,6 +275,7 @@ impl Session {
                 bid_sz: bq,
                 ask_px: ap,
                 ask_sz: aq,
+                segment: self.segment,
             });
         }
     }
@@ -285,18 +333,26 @@ impl Session {
             .merge_snapshot_applied(snap, &mut pending_quotes, &mut applied_events)
         {
             MergeOutcome::Synced { .. } => {
+                // Each successful merge after the first is a resync
+                // or recovery onto a fresh book: quotes it emits
+                // open a new acquisition segment.
+                if self.ever_synced {
+                    self.segment = self.segment.saturating_add(1);
+                } else {
+                    self.ever_synced = true;
+                }
                 self.journal.append(JournalRecord::Snapshot {
                     last_update_id: snap.last_update_id,
-                    bids: snap.bids.clone(),
-                    asks: snap.asks.clone(),
+                    bids: levels_to_f64(&snap.bids),
+                    asks: levels_to_f64(&snap.asks),
                 });
                 for ev in applied_events {
                     self.journal.append(JournalRecord::Depth {
                         time_ms: ev.event_ms,
                         u_first: ev.u_first,
                         u_last: ev.u_last,
-                        bids: ev.bids,
-                        asks: ev.asks,
+                        bids: levels_to_f64(&ev.bids),
+                        asks: levels_to_f64(&ev.asks),
                     });
                 }
                 // The book is synced; an outstanding snapshot fetch is
@@ -310,6 +366,7 @@ impl Session {
                         bid_sz: bq,
                         ask_px: ap,
                         ask_sz: aq,
+                        segment: self.segment,
                     });
                 }
                 true
@@ -362,8 +419,8 @@ impl Session {
             time_ms: ev.event_ms,
             u_first: ev.u_first,
             u_last: ev.u_last,
-            bids: ev.bids.clone(),
-            asks: ev.asks.clone(),
+            bids: levels_to_f64(&ev.bids),
+            asks: levels_to_f64(&ev.asks),
         };
         if let DepthOutcome::Applied = self.sync.on_depth(ev) {
             self.journal.append(depth_record);
@@ -447,14 +504,54 @@ pub fn parse_agg_trade(data: &serde_json::Value) -> Result<Trade, String> {
     })
 }
 
+/// Publish a finished recording: finalize the journal first, and
+/// only then write trades.parquet, quotes.parquet, and meta.json.
+/// A journal finalization failure propagates as an error and no
+/// session files or complete metadata are published, so a recording
+/// whose journal tail never reached disk can never look successful.
+/// Retrying with a working sink publishes the same session, journal
+/// records included exactly once (see `Session::finish_journal`).
+fn publish_recorded_session(
+    session: &mut Session,
+    journal_sink: &mut dyn JournalSink,
+    symbol: &str,
+    out_dir: &str,
+) -> Result<SessionMeta, Box<dyn Error>> {
+    session.finish_journal(journal_sink)?;
+    storage::write_trades(&format!("{out_dir}/trades.parquet"), &session.trades)?;
+    storage::write_quotes(&format!("{out_dir}/quotes.parquet"), &session.quotes)?;
+    let meta = SessionMeta {
+        symbol: symbol.to_uppercase(),
+        n_trades: session.trades.len(),
+        n_quotes: session.quotes.len(),
+        resyncs: session.resyncs,
+        t0_ms: session.trades.first().map(|t| t.time_ms).unwrap_or(0),
+        t1_ms: session.trades.last().map(|t| t.time_ms).unwrap_or(0),
+        saved_at: format!("{:?}", SystemTime::now()),
+    };
+    std::fs::write(
+        format!("{out_dir}/meta.json"),
+        serde_json::to_string_pretty(&meta)?,
+    )?;
+    Ok(meta)
+}
+
 /// Record `minutes` minutes of market data into `out_dir`.
 /// Writes trades.parquet, quotes.parquet, meta.json, and a journal/
 /// directory holding the raw event journal in segment files.
+/// `out_dir` must be fresh: a missing or empty directory is fine,
+/// an occupied directory is refused before anything in it is
+/// touched, so a second recording into the same directory can
+/// never overwrite or append to the first session.
 pub async fn record_session(
     symbol: &str,
     minutes: f64,
     out_dir: &str,
 ) -> Result<SessionMeta, Box<dyn Error>> {
+    // Refuse an occupied output directory before modifying
+    // anything, including before connection setup. This check
+    // creates nothing.
+    storage::check_fresh_output_dir(std::path::Path::new(out_dir))?;
     // Validate the connection policy before the retry loop: a bad proxy
     // URL will never succeed, so retrying it until the deadline would
     // just burn the whole session. Fail fast with an actionable error.
@@ -468,9 +565,11 @@ pub async fn record_session(
 
     // The journal lives next to the session files and is flushed in
     // batches while recording runs, so a crash keeps every completed
-    // batch. Journal write failures are reported but never abort the
-    // recording itself.
-    std::fs::create_dir_all(out_dir)?;
+    // batch. A journal write failure mid-recording is reported and
+    // the batch stays queued for the next pump; a failure to
+    // finalize the journal at the end fails the recording instead
+    // of publishing it as complete.
+    storage::create_fresh_output_dir(std::path::Path::new(out_dir))?;
     let mut journal_sink =
         storage::JournalFileSink::create(std::path::Path::new(&format!("{out_dir}/journal")))?;
     let session_id = format!(
@@ -543,27 +642,7 @@ pub async fn record_session(
         }
     }
 
-    if let Err(e) = session.finish_journal(&mut journal_sink) {
-        eprintln!("record: journal finish failed: {e}");
-    }
-
-    std::fs::create_dir_all(out_dir)?;
-    storage::write_trades(&format!("{out_dir}/trades.parquet"), &session.trades)?;
-    storage::write_quotes(&format!("{out_dir}/quotes.parquet"), &session.quotes)?;
-    let meta = SessionMeta {
-        symbol: symbol.to_uppercase(),
-        n_trades: session.trades.len(),
-        n_quotes: session.quotes.len(),
-        resyncs: session.resyncs,
-        t0_ms: session.trades.first().map(|t| t.time_ms).unwrap_or(0),
-        t1_ms: session.trades.last().map(|t| t.time_ms).unwrap_or(0),
-        saved_at: format!("{:?}", SystemTime::now()),
-    };
-    std::fs::write(
-        format!("{out_dir}/meta.json"),
-        serde_json::to_string_pretty(&meta)?,
-    )?;
-    Ok(meta)
+    publish_recorded_session(&mut session, &mut journal_sink, symbol, out_dir)
 }
 
 #[cfg(test)]
@@ -877,7 +956,10 @@ mod tests {
         let t0 = std::time::Instant::now();
         // 3-second deadline: without fail-fast this would take ~3s of
         // backoff retries; with fail-fast it returns in milliseconds.
-        let err = record_session("BTCUSDT", 0.05, "/tmp/tf8-should-not-exist")
+        let fresh = std::env::temp_dir()
+            .join(format!("toxicflow_bad_proxy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresh);
+        let err = record_session("BTCUSDT", 0.05, fresh.to_str().unwrap())
             .await
             .expect_err("bad proxy config must fail");
         let elapsed = t0.elapsed();
@@ -899,4 +981,127 @@ mod tests {
             "failed fast in {elapsed:?}, not after the deadline"
         );
     }
+    /// Sink that refuses its first batch, then accepts everything
+    /// and keeps every batch it accepted.
+    struct FailOnceSink {
+        fail_next: bool,
+        written: Vec<JournalBatch>,
+    }
+
+    impl JournalSink for FailOnceSink {
+        fn write_batch(&mut self, batch: &JournalBatch) -> Result<(), StorageError> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(StorageError::Io("synthetic sink failure".to_string()));
+            }
+            self.written.push(batch.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn audit_segment_increments_on_resync_merge() {
+        let mut s = Session::new();
+        buffer(&mut s, &depth_event(101, 101, &[(100.0, 6.0)], &[]));
+        assert!(s.merge_snapshot(&snapshot(100)));
+        assert_eq!(s.segment(), 0);
+        assert_eq!(s.quotes.len(), 1);
+        assert_eq!(s.quotes[0].segment, 0);
+        // A fresh connection resyncs onto a new book: the quotes the
+        // recovery merge emits open segment 1.
+        s.reset_sync();
+        buffer(&mut s, &depth_event(201, 201, &[(100.0, 7.0)], &[]));
+        let mut snap2 = snapshot(100);
+        snap2.last_update_id = 200;
+        assert!(s.merge_snapshot(&snap2));
+        assert_eq!(s.segment(), 1);
+        assert_eq!(s.quotes.len(), 2);
+        assert_eq!(s.quotes[1].segment, 1);
+        // A failed merge emits nothing and does not advance the
+        // segment.
+        s.reset_sync();
+        buffer(&mut s, &depth_event(401, 401, &[(100.0, 8.0)], &[]));
+        assert!(!s.merge_snapshot(&snapshot(100)));
+        assert_eq!(s.segment(), 1);
+        assert_eq!(s.quotes.len(), 2);
+    }
+
+    #[test]
+    fn audit_p1_3_finish_failure_publishes_nothing_and_retry_preserves_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "toxicflow_finish_retry_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.to_str().unwrap().to_string();
+
+        let mut s = Session::new();
+        s.begin_journal("sess-retry", "BTCUSDT");
+        buffer(&mut s, &depth_event(101, 101, &[(100.0, 6.0)], &[]));
+        assert!(s.merge_snapshot(&snapshot(100)));
+
+        // The sink refuses the final partial batch once: publishing
+        // fails and no session files or complete metadata appear.
+        let mut sink = FailOnceSink {
+            fail_next: true,
+            written: Vec::new(),
+        };
+        let err = publish_recorded_session(&mut s, &mut sink, "BTCUSDT", &out)
+            .expect_err("journal finalization failure must fail the recording");
+        assert!(err.to_string().contains("synthetic sink failure"), "got {err}");
+        assert!(sink.written.is_empty());
+        assert!(!dir.join("meta.json").exists(), "no complete metadata");
+        assert!(!dir.join("trades.parquet").exists());
+        assert!(!dir.join("quotes.parquet").exists());
+
+        // Retrying with the now-working sink preserves every record
+        // exactly once, in order, session_end included once.
+        let meta = publish_recorded_session(&mut s, &mut sink, "BTCUSDT", &out).unwrap();
+        assert_eq!(meta.n_quotes, 1);
+        assert!(dir.join("meta.json").exists());
+        let entries: Vec<_> = sink
+            .written
+            .iter()
+            .flat_map(|b| b.entries.iter())
+            .collect();
+        let kinds: Vec<&str> = entries.iter().map(|e| e.record.kind_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["session_start", "snapshot", "depth", "session_end"]
+        );
+        let seqs: Vec<u64> = entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_p1_4_second_record_into_occupied_dir_fails_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "toxicflow_occupied_record_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("journal")).unwrap();
+        std::fs::write(dir.join("meta.json"), b"first session meta").unwrap();
+        std::fs::write(
+            dir.join("journal").join("seg-000000.parquet"),
+            b"first session journal",
+        )
+        .unwrap();
+        let err = record_session("BTCUSDT", 0.01, dir.to_str().unwrap())
+            .await
+            .expect_err("occupied output directory must be refused");
+        assert!(err.to_string().contains("not empty"), "got {err}");
+        assert_eq!(
+            std::fs::read(dir.join("meta.json")).unwrap(),
+            b"first session meta"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("journal").join("seg-000000.parquet")).unwrap(),
+            b"first session journal"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
 }

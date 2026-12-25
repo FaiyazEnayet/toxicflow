@@ -833,6 +833,7 @@ pub fn pilot_fixture() -> (Vec<Quote>, Vec<Trade>) {
             bar_steps += if up { 1 } else { -1 };
             events_since_close += 1;
             quotes.push(Quote {
+                segment: 0,
                 time_ms: t,
                 bid_px: mid - 0.05,
                 bid_sz: 1.0,
@@ -992,6 +993,7 @@ mod tests {
 
     fn q(t: i64, mid: f64) -> Quote {
         Quote {
+            segment: 0,
             time_ms: t,
             bid_px: mid - 0.05,
             bid_sz: 1.0,

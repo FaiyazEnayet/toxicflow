@@ -87,6 +87,36 @@ def information_speed(data_dir, report_path, *, required):
     return fig, verdict
 
 
+def mask_forward_returns_crossing_missing_bars(ofi, horizon_bars=3, bar_ms=10_000):
+    """Blank forward returns that cross a missing bar.
+
+    The exporter already writes NaN for these; this mask is the
+    dashboard-side guard for older exports. A bar's forward return
+    stands only when every bar it spans is present on the grid
+    (consecutive ``time_ms`` steps), marked observed when the
+    export carries an ``observed`` column, and in one acquisition
+    segment when it carries a ``segment`` column. Anything else
+    becomes NaN and is dropped by the scatter below, so a move
+    during an outage is never plotted as a horizon return.
+    """
+    if "fwd_ret_bps" not in ofi.columns:
+        return ofi
+    out = ofi.copy()
+    valid = pd.Series(True, index=out.index)
+    if "time_ms" in out.columns:
+        for step in range(1, horizon_bars + 1):
+            valid &= out["time_ms"].shift(-step) - out["time_ms"] == step * bar_ms
+    if "observed" in out.columns:
+        observed = out["observed"].astype(bool)
+        for step in range(horizon_bars + 1):
+            valid &= observed.shift(-step, fill_value=False)
+    if "segment" in out.columns:
+        for step in range(1, horizon_bars + 1):
+            valid &= out["segment"].shift(-step) == out["segment"]
+    out.loc[~valid.fillna(False).astype(bool), "fwd_ret_bps"] = float("nan")
+    return out
+
+
 def build(data_dir):
     vpin, kyle, ofi, cal, s = load(data_dir)
     gate = s["vpin"]["gate_threshold"]
@@ -156,6 +186,7 @@ def build(data_dir):
     )
 
     # Row 3: OFI vs forward return scatter + binned means
+    ofi = mask_forward_returns_crossing_missing_bars(ofi)
     fwd = ofi.dropna(subset=["fwd_ret_bps"])
     fig.add_trace(
         go.Scatter(

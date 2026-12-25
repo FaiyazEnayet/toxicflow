@@ -254,7 +254,19 @@ pub fn build_hazard_dataset(quotes: &[Quote], bar_ms: i64, cutoff_bars: usize) -
                 }
             }
             None => {
-                if i + cutoff_bars >= n {
+                // Earliest censoring boundary wins: a gap inside the
+                // bars that do exist censors at the gap even when the
+                // full cutoff window also runs past the last bar.
+                // Checking Incomplete first would credit the row with
+                // at-risk bars past the gap (and mislabel the reason)
+                // whenever the session ends soon after an outage. On
+                // a fully observed window this branch is unreachable,
+                // so continuous-data rows are unchanged.
+                if let Some(g) = first_unobserved(i + 1, scan_end) {
+                    rows.push(gap_row(i, t_observe, t_decision, g, &bars));
+                    counts.n_censored += 1;
+                    counts.censored_gap += 1;
+                } else if i + cutoff_bars >= n {
                     rows.push(HazardRow {
                         decision_bar: i,
                         t_observe_ms: t_observe,
@@ -269,11 +281,6 @@ pub fn build_hazard_dataset(quotes: &[Quote], bar_ms: i64, cutoff_bars: usize) -
                     });
                     counts.n_censored += 1;
                     counts.censored_incomplete += 1;
-                } else if !window_observed(i + 1, i + cutoff_bars) {
-                    let g = first_unobserved(i + 1, i + cutoff_bars).unwrap_or(i + 1);
-                    rows.push(gap_row(i, t_observe, t_decision, g, &bars));
-                    counts.n_censored += 1;
-                    counts.censored_gap += 1;
                 } else {
                     rows.push(HazardRow {
                         decision_bar: i,
@@ -929,5 +936,48 @@ mod tests {
         })
         .to_string();
         assert_ne!(hazard_grid_from_json(&mutated).unwrap(), grid);
+    }
+
+    #[test]
+    fn hazard_gap_before_session_end_censors_at_gap_not_incomplete() {
+        // 40 bars on the 10 s grid, constant mid, bar 37 missing and
+        // bars 38 and 39 observed again. Decision bar 35 with cutoff
+        // 10: the cutoff window runs past the last bar, but the gap
+        // at bar 37 is the earliest censoring boundary, so the row
+        // is Gap with wait_bars = 37 - 1 - 35 = 1 (at risk through
+        // bar 36 only), never Incomplete with wait_bars = 4.
+        let bar_ms = 10_000i64;
+        let quotes: Vec<Quote> = (0..40i64)
+            .filter(|b| *b != 37)
+            .map(|b| Quote {
+                time_ms: b * bar_ms,
+                bid_px: 99.95,
+                bid_sz: 5.0,
+                ask_px: 100.05,
+                ask_sz: 5.0,
+                segment: 0,
+            })
+            .collect();
+        let ds = build_hazard_dataset(&quotes, bar_ms, 10);
+        assert_eq!(ds.counts.n_bars, 40);
+        let row = ds
+            .rows
+            .iter()
+            .find(|r| r.decision_bar == 35)
+            .expect("decision bar 35 is admitted");
+        assert!(!row.event);
+        assert_eq!(row.censor, Some(CensorReason::Gap));
+        assert_eq!(row.wait_bars, 1);
+        assert_eq!(row.t_censor_ms, 37 * bar_ms);
+        // No row may claim at-risk time across the missing bar: any
+        // censored row decided before bar 37 ends by bar 37.
+        for r in ds.rows.iter().filter(|r| r.decision_bar < 37) {
+            assert!(
+                r.t_censor_ms <= 37 * bar_ms,
+                "row {} censors at {} past the gap",
+                r.decision_bar,
+                r.t_censor_ms
+            );
+        }
     }
 }

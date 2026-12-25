@@ -4066,6 +4066,91 @@ pub fn classify_quote_age(quote_age_ms: i64) -> &'static str {
 /// volume) on the volume clock.
 pub type VolumeClockSeries = (Vec<f64>, Vec<f64>, f64);
 
+/// (bucket last-trade price, bucket summed quote OFI, bucket
+/// observation mask, bucket volume) on the volume clock. The mask
+/// is false for every bucket whose trade-time interval contains a
+/// quote segment boundary or the recovery quote after an outage,
+/// so response windows touching that bucket are censored exactly
+/// as windows touching an unobserved fixed-clock bar are.
+pub type VolumeClockObservedSeries = (Vec<f64>, Vec<f64>, Vec<bool>, f64);
+
+/// Boundary flag per quote for the alternative clocks: true when
+/// the quote opens a new segment, either because its `segment`
+/// differs from the previous quote's or because at least one whole
+/// `bar_ms` bar between the two quotes held no quote (the same
+/// empty-bar rule `ofi_bars` uses to reset the recovery event on
+/// the fixed clock). The first quote is never a boundary. On
+/// continuous segment-0 data every flag is false, which is what
+/// keeps the alternative-clock builders bit-identical to their
+/// frozen November form there.
+fn quote_boundary_before(quotes: &[Quote], bar_ms: i64) -> Vec<bool> {
+    let grid = if bar_ms > 0 { bar_ms } else { SPEED_BAR_MS };
+    quotes
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            if i == 0 {
+                return false;
+            }
+            let prev = &quotes[i - 1];
+            q.segment != prev.segment
+                || q.time_ms.div_euclid(grid) > prev.time_ms.div_euclid(grid) + 1
+        })
+        .collect()
+}
+
+/// Event-clock series: blocks of `EVENT_TIME_QUOTES_PER_BAR`
+/// consecutive quote updates, block mid from the last quote in
+/// the block, block OFI the summed per-quote OFI events.
+///
+/// Boundary rule: a block containing a boundary quote (segment
+/// change or recovery after an empty bar) is marked unobserved,
+/// including when the boundary quote opens the block, so it acts
+/// as the censoring barrier the unobserved bars provide on the
+/// fixed clock and no response window joins pre-outage and
+/// post-recovery blocks. The boundary quote's own OFI event,
+/// which compares against the last pre-boundary quote, is
+/// excluded from its block sum, so changing that pre-boundary
+/// quote cannot change the recovered segment's first
+/// contribution. Grouping itself is unchanged (blocks are not
+/// regrouped at a boundary). On continuous segment-0 data no
+/// block is masked and no event is excluded: exactly the frozen
+/// grouping, sums, and all-true mask. Returns `None` below 30
+/// blocks, as the variant builder has always required.
+pub fn build_event_clock_series(quotes: &[Quote], bar_ms: i64) -> Option<BarSeries> {
+    let events = ofi_events(quotes);
+    build_event_clock_series_from_events(quotes, &events, bar_ms)
+}
+
+fn build_event_clock_series_from_events(
+    quotes: &[Quote],
+    events: &[f64],
+    bar_ms: i64,
+) -> Option<BarSeries> {
+    let boundary = quote_boundary_before(quotes, bar_ms);
+    let mut mid = Vec::new();
+    let mut ofi = Vec::new();
+    let mut observed = Vec::new();
+    let mut i = 0usize;
+    while i < quotes.len() {
+        let j = (i + EVENT_TIME_QUOTES_PER_BAR).min(quotes.len());
+        mid.push(quotes[j - 1].mid());
+        ofi.push(
+            (i..j)
+                .filter(|&k| !boundary[k])
+                .map(|k| events.get(k).copied().unwrap_or(0.0))
+                .sum(),
+        );
+        observed.push(!(i..j).any(|k| boundary[k]));
+        i = j;
+    }
+    if mid.len() >= 30 {
+        Some(BarSeries { mid, ofi, observed })
+    } else {
+        None
+    }
+}
+
 /// Per-bar inputs the headline bar series discards but the
 /// variants need, aligned to the same bar grid as `BarSeries`.
 #[derive(Debug, Clone)]
@@ -4084,6 +4169,11 @@ pub struct VariantInputs {
     /// (bucket last-trade price, bucket summed quote OFI,
     /// bucket volume) on the volume clock, when trades support it.
     pub volume_clock: Option<VolumeClockSeries>,
+    /// Observation mask aligned to `volume_clock` buckets: false
+    /// for buckets crossing a segment boundary or outage (see
+    /// `build_volume_clock_series_observed`). Empty when there is
+    /// no volume clock.
+    pub volume_clock_observed: Vec<bool>,
     pub volume_clock_reason: Option<String>,
     pub half_second_series: Option<BarSeries>,
     pub event_series: Option<BarSeries>,
@@ -4100,11 +4190,49 @@ pub struct VariantInputs {
 /// regressor is the sum of quote OFI events whose timestamps fall
 /// inside the bucket's trade-time interval. Returns (prices,
 /// ofis, bucket_vol).
+///
+/// This is the boundary-aware builder with the observation mask
+/// dropped; callers that estimate response windows must use
+/// `build_volume_clock_series_observed` so windows crossing an
+/// outage are censored. The OFI sums here already exclude every
+/// boundary quote's cross-segment event. On continuous segment-0
+/// data the result is exactly the frozen November series.
 pub fn build_volume_clock_series(
     trades: &[Trade],
     quotes: &[Quote],
     target_buckets: usize,
 ) -> Option<VolumeClockSeries> {
+    build_volume_clock_series_observed(trades, quotes, target_buckets)
+        .map(|(price, ofi, _observed, vol)| (price, ofi, vol))
+}
+
+/// Boundary-aware volume-clock series with its observation mask,
+/// on the published one-second gap grid (`SPEED_BAR_MS`).
+/// Bucketing is unchanged (a bucket partly filled before an
+/// outage is still completed by later trades), but the bucket
+/// whose trade-time interval contains the recovery quote or a
+/// segment boundary is marked unobserved, and the boundary
+/// quote's OFI event is excluded from every bucket sum, so
+/// changing the last pre-gap quote cannot change the recovered
+/// segment's first bucket contribution. The masked bucket is the
+/// censoring barrier: response and bootstrap windows touching it
+/// are dropped, exactly as on the fixed clock. On continuous
+/// segment-0 data the mask is all true and prices, OFI sums, and
+/// bucket volume are the frozen values.
+pub fn build_volume_clock_series_observed(
+    trades: &[Trade],
+    quotes: &[Quote],
+    target_buckets: usize,
+) -> Option<VolumeClockObservedSeries> {
+    build_volume_clock_series_on_grid(trades, quotes, target_buckets, SPEED_BAR_MS)
+}
+
+fn build_volume_clock_series_on_grid(
+    trades: &[Trade],
+    quotes: &[Quote],
+    target_buckets: usize,
+    bar_ms: i64,
+) -> Option<VolumeClockObservedSeries> {
     if trades.is_empty() || quotes.is_empty() || target_buckets == 0 {
         return None;
     }
@@ -4134,17 +4262,49 @@ pub fn build_volume_clock_series(
     if ends.len() < 30 {
         return None;
     }
-    // Quote OFI events into buckets by timestamp.
+    // Quote OFI events into buckets by timestamp, excluding every
+    // boundary quote's event: it compares against the last
+    // pre-boundary quote and would attribute the whole outage
+    // liquidity change to the recovery bucket. `ofi_events`
+    // already resets segment changes; this also covers an empty-
+    // bar gap inside one segment.
+    let boundary = quote_boundary_before(quotes, bar_ms);
     let events = ofi_events(quotes);
     let mut ofi = vec![0.0f64; ends.len()];
-    for (q, e) in quotes.iter().zip(events.iter()) {
+    for (k, (q, e)) in quotes.iter().zip(events.iter()).enumerate() {
+        if boundary[k] {
+            continue;
+        }
         let idx = ends.partition_point(|(end, _)| *end < q.time_ms);
         if idx < ends.len() {
             ofi[idx] += e;
         }
     }
+    // A bucket is unobserved when a boundary quote falls inside
+    // its trade-time interval (previous bucket end, this end]:
+    // that bucket joins pre-boundary and post-boundary flow, or
+    // is the first bucket closing after recovery, and either way
+    // no response window may touch it.
+    let mut boundary_times: Vec<i64> = quotes
+        .iter()
+        .zip(boundary.iter())
+        .filter(|(_, b)| **b)
+        .map(|(q, _)| q.time_ms)
+        .collect();
+    boundary_times.sort_unstable();
+    let mut observed = Vec::with_capacity(ends.len());
+    let mut prev_end: Option<i64> = None;
+    for (end, _) in &ends {
+        let up_to_end = boundary_times.partition_point(|t| *t <= *end);
+        let up_to_prev = match prev_end {
+            Some(p) => boundary_times.partition_point(|t| *t <= p),
+            None => 0,
+        };
+        observed.push(up_to_end == up_to_prev);
+        prev_end = Some(*end);
+    }
     let price: Vec<f64> = ends.iter().map(|(_, p)| *p).collect();
-    Some((price, ofi, bucket_vol))
+    Some((price, ofi, observed, bucket_vol))
 }
 
 /// Build the variant inputs from one session's recorded quotes
@@ -4216,19 +4376,25 @@ pub fn build_variant_inputs(
         }
         _ => (None, vec![0usize; n], false),
     };
-    let (volume_clock, volume_clock_reason) = match trades {
-        Some(ts) if trades_supplied => match build_volume_clock_series(ts, quotes, n.max(1)) {
-            Some(v) => (Some(v), None),
-            None => (
-                None,
-                Some(
-                    "the recorded trades do not fill enough equal-volume buckets"
-                        .to_string(),
+    let (volume_clock, volume_clock_observed, volume_clock_reason) = match trades {
+        Some(ts) if trades_supplied => {
+            match build_volume_clock_series_on_grid(ts, quotes, n.max(1), bar_ms) {
+                Some((price, ofi, observed, vol)) => {
+                    (Some((price, ofi, vol)), observed, None)
+                }
+                None => (
+                    None,
+                    Vec::new(),
+                    Some(
+                        "the recorded trades do not fill enough equal-volume buckets"
+                            .to_string(),
+                    ),
                 ),
-            ),
-        },
+            }
+        }
         _ => (
             None,
+            Vec::new(),
             Some(
                 "no recorded trades were supplied for this session, so the volume clock cannot be built"
                     .to_string(),
@@ -4240,26 +4406,7 @@ pub fn build_variant_inputs(
     } else {
         None
     };
-    let event_series = {
-        let mut mid = Vec::new();
-        let mut ofi = Vec::new();
-        let mut i = 0usize;
-        while i < quotes.len() {
-            let j = (i + EVENT_TIME_QUOTES_PER_BAR).min(quotes.len());
-            mid.push(quotes[j - 1].mid());
-            ofi.push(events[i..j].iter().sum());
-            i = j;
-        }
-        if mid.len() >= 30 {
-            Some(BarSeries {
-                observed: vec![true; mid.len()],
-                mid,
-                ofi,
-            })
-        } else {
-            None
-        }
-    };
+    let event_series = build_event_clock_series_from_events(quotes, &events, bar_ms);
     let mut diffs: Vec<i64> = quotes
         .windows(2)
         .map(|w| w[1].time_ms - w[0].time_ms)
@@ -4288,6 +4435,7 @@ pub fn build_variant_inputs(
         trades_supplied,
         trade_price,
         volume_clock,
+        volume_clock_observed,
         volume_clock_reason,
         half_second_series,
         event_series,
@@ -4994,9 +5142,26 @@ fn compute_variants(
             let bs = BarSeries {
                 mid: price.clone(),
                 ofi: ofi.clone(),
-                observed: vec![true; price.len()],
+                // Boundary buckets are unobserved, so lp_pair and
+                // the segment bootstrap censor every window that
+                // would join the two sides of an outage. The mask
+                // is all true on continuous data.
+                observed: if inputs.volume_clock_observed.len() == price.len() {
+                    inputs.volume_clock_observed.clone()
+                } else {
+                    vec![true; price.len()]
+                },
             };
-            let bsd = population_sd(&bs.ofi);
+            // Scale from observed buckets only, as the half-second
+            // variant already does; identical when all observed.
+            let bsd = population_sd(
+                &bs.ofi
+                    .iter()
+                    .zip(bs.observed.iter())
+                    .filter(|(_, o)| **o)
+                    .map(|(v, _)| *v)
+                    .collect::<Vec<_>>(),
+            );
             if bsd > 0.0 && bs.mid.len() > max_h + 100 {
                 let nb = bs.mid.len();
                 let (c, k, _, _) = lp_pair(
@@ -5160,7 +5325,16 @@ fn compute_variants(
     let (event_time, event_reason) = match &inputs.event_series {
         Some(es) if es.mid.len() > max_h + 100 => {
             let en = es.mid.len();
-            let esd = population_sd(&es.ofi);
+            // Scale from observed blocks only; identical to the
+            // frozen all-block scale when every block is observed.
+            let esd = population_sd(
+                &es.ofi
+                    .iter()
+                    .zip(es.observed.iter())
+                    .filter(|(_, o)| **o)
+                    .map(|(v, _)| *v)
+                    .collect::<Vec<_>>(),
+            );
             let (c, k, _, _) = lp_pair(&es.mid, &es.ofi, &es.observed, &vec![false; en], &vec![true; en], horizons_bars, esd, false);
             let boot = bootstrap_engine(es, None, horizons_bars, horizons_s, 300, cfg.sensitivity_resamples, cfg.seed ^ 0x5EED_0000_0000_0003, false, false, false);
             (
@@ -6285,6 +6459,7 @@ mod tests {
             bid_sz: bq,
             ask_px: ap,
             ask_sz: aq,
+            segment: 0,
         };
         let quotes = vec![
             q(0, 100.0, 1.0, 101.0, 3.0),   // micro (100*3 + 101*1)/4 = 100.25
@@ -6342,6 +6517,7 @@ mod tests {
                 bid_sz: 1.0 + (i % 3) as f64,
                 ask_px: 100.1,
                 ask_sz: 1.0,
+                segment: 0,
             })
             .collect();
         let (price, ofi, vol) =
@@ -6358,6 +6534,131 @@ mod tests {
         let total: f64 = events.iter().sum();
         let bucketed: f64 = ofi.iter().sum();
         assert!((bucketed - total).abs() < 1e-9, "{bucketed} vs {total}");
+    }
+
+    #[test]
+    fn alternative_clocks_censor_the_same_synthetic_outage() {
+        // One outage read on all three clocks: 300 quotes at
+        // 100 ms spacing, a 30 s silence, then 300 quotes in
+        // segment 1; one unit trade beside every quote. Fixed
+        // clock: bars 30..60 unobserved and boundary bar 60
+        // unobserved, with bar 61 the first fully observed
+        // post-recovery bar.
+        // Event clock: block 30 opens with the recovery quote and
+        // is the unobserved barrier. Volume clock (90 buckets):
+        // bucket 45 is the first bucket closing after recovery
+        // and is unobserved. On every clock the recovery quote's
+        // cross-gap OFI event is excluded, so rewriting the last
+        // pre-gap quote cannot change the recovered segment's
+        // first contribution.
+        let build = |outage: bool, rewrite_pre_gap: bool| {
+            let mut quotes = Vec::new();
+            let mut trades = Vec::new();
+            for i in 0..600i64 {
+                let post = i >= 300;
+                let t = if outage && post {
+                    60_000 + (i - 300) * 100
+                } else {
+                    i * 100
+                };
+                let mut q = Quote {
+                    time_ms: t,
+                    bid_px: 99.9,
+                    bid_sz: 1.0 + (i % 10) as f64 * 0.1,
+                    ask_px: 100.1,
+                    ask_sz: 1.0,
+                    segment: if outage && post { 1 } else { 0 },
+                };
+                if rewrite_pre_gap && i == 299 {
+                    q.bid_px = 90.0;
+                    q.bid_sz = 50.0;
+                    q.ask_px = 110.0;
+                    q.ask_sz = 50.0;
+                }
+                quotes.push(q);
+                trades.push(Trade {
+                    time_ms: t,
+                    price: 100.0,
+                    qty: 1.0,
+                    is_buyer_maker: false,
+                });
+            }
+            (quotes, trades)
+        };
+
+        let (quotes, trades) = build(true, false);
+        let (quotes_rw, trades_rw) = build(true, true);
+
+        // Fixed clock.
+        let fixed = build_bar_series(&quotes, 1_000);
+        let fixed_rw = build_bar_series(&quotes_rw, 1_000);
+        assert_eq!(fixed.mid.len(), 90);
+        assert!(fixed.observed[..30].iter().all(|o| *o));
+        assert!(fixed.observed[30..=60].iter().all(|o| !*o));
+        assert!(fixed.observed[61..].iter().all(|o| *o));
+        assert!((fixed.ofi[60] - 0.9).abs() < 1e-9, "fixed {}", fixed.ofi[60]);
+        assert_eq!(fixed.ofi[60].to_bits(), fixed_rw.ofi[60].to_bits());
+        assert_eq!(fixed.observed, fixed_rw.observed);
+
+        // Event clock.
+        let event = build_event_clock_series(&quotes, 1_000).expect("event series");
+        let event_rw = build_event_clock_series(&quotes_rw, 1_000).expect("event series");
+        assert_eq!(event.mid.len(), 60);
+        assert!(!event.observed[30], "recovery block must be the barrier");
+        assert_eq!(
+            event.observed.iter().filter(|o| !**o).count(),
+            1,
+            "only the recovery block is masked"
+        );
+        assert_eq!(segments_of(&event.observed), vec![(0, 30), (31, 60)]);
+        assert!((event.ofi[30] - 0.9).abs() < 1e-9, "event {}", event.ofi[30]);
+        assert_eq!(event.ofi[30].to_bits(), event_rw.ofi[30].to_bits());
+        assert_eq!(event.mid[30].to_bits(), event_rw.mid[30].to_bits());
+        assert_eq!(event.observed, event_rw.observed);
+
+        // Volume clock.
+        let (price, vofi, vobs, _vol) =
+            build_volume_clock_series_observed(&trades, &quotes, 90).expect("volume clock");
+        let (price_rw, vofi_rw, vobs_rw, _vol_rw) =
+            build_volume_clock_series_observed(&trades_rw, &quotes_rw, 90)
+                .expect("volume clock");
+        assert_eq!(price.len(), 90);
+        assert!(!vobs[45], "first post-recovery bucket must be masked");
+        assert_eq!(vobs.iter().filter(|o| !**o).count(), 1);
+        assert_eq!(segments_of(&vobs), vec![(0, 45), (46, 90)]);
+        assert!((vofi[45] - 0.6).abs() < 1e-9, "volume {}", vofi[45]);
+        assert_eq!(vofi[45].to_bits(), vofi_rw[45].to_bits());
+        assert_eq!(price[45].to_bits(), price_rw[45].to_bits());
+        assert_eq!(vobs, vobs_rw);
+
+        // The variant wiring carries the same masks.
+        let inputs = build_variant_inputs(&quotes, Some(&trades), 1_000);
+        assert_eq!(
+            inputs.event_series.as_ref().map(|s| s.observed.clone()),
+            Some(event.observed.clone())
+        );
+        assert_eq!(inputs.volume_clock_observed, vobs);
+
+        // Continuous segment-0 control: no mask anywhere and the
+        // boundary-position quote event is counted, which is the
+        // frozen November behavior the boundary rule must not
+        // disturb.
+        let (quotes_c, trades_c) = build(false, false);
+        let event_c = build_event_clock_series(&quotes_c, 1_000).expect("event series");
+        assert!(event_c.observed.iter().all(|o| *o));
+        assert!(
+            event_c.ofi[30].abs() < 1e-9,
+            "continuous block keeps the wrap event: {}",
+            event_c.ofi[30]
+        );
+        let (_p, vofi_c, vobs_c, _v) =
+            build_volume_clock_series_observed(&trades_c, &quotes_c, 90).expect("volume clock");
+        assert!(vobs_c.iter().all(|o| *o));
+        assert!(
+            (vofi_c[45] + 0.3).abs() < 1e-9,
+            "continuous bucket keeps the wrap event: {}",
+            vofi_c[45]
+        );
     }
 
     #[test]
@@ -6417,6 +6718,7 @@ mod tests {
                 bid_sz: 1.0 + (xorshift(&mut s) + 1.0) * 2.0,
                 ask_px: price + 0.05,
                 ask_sz: 1.0 + (xorshift(&mut s) + 1.0) * 2.0,
+                segment: 0,
             });
             trades.push(Trade {
                 time_ms: i as i64 * 1_000 + 500,
@@ -6483,6 +6785,7 @@ mod tests {
                 bid_sz: 1.0 + (xorshift(&mut s) + 1.0) * 2.0,
                 ask_px: price + 0.05,
                 ask_sz: 1.0 + (xorshift(&mut s) + 1.0) * 2.0,
+                segment: 0,
             });
             trades.push(Trade {
                 time_ms: i as i64 * 1_000 + 500,
@@ -6753,6 +7056,7 @@ mod tests {
                 bid_sz: 1.0 + (xorshift(&mut s) + 1.0) * 2.0,
                 ask_px: price + 0.05,
                 ask_sz: 1.0 + (xorshift(&mut s) + 1.0) * 2.0,
+                segment: 0,
             });
             trades.push(Trade {
                 time_ms: i as i64 * 1_000 + 500,
@@ -6815,6 +7119,7 @@ mod tests {
             bid_sz: 1.0,
             ask_px: 100.1,
             ask_sz: 1.0,
+            segment: 0,
         };
         // Constant quotes: no OFI variation at all.
         let quotes: Vec<Quote> = (0..2000).map(|i| q(i * 1000)).collect();
