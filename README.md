@@ -15,9 +15,9 @@
   <a href="#run-locally"><img src="https://img.shields.io/badge/Run-Locally-202326?style=for-the-badge&labelColor=17191b" alt="Run Locally"></a>
 </p>
 
-**In plain English:** toxicflow's goal is to record crypto order books and trades accurately, then measure whether buying and selling pressure looks informed or harmful to other traders.
-
 Toxicflow records exchange order flow, reconstructs market state and tests whether liquidity signals carry useful short-horizon information, and traces how the mid-price responds to order-flow shocks over the seconds after they land. Every signal is measured on real exchange data, with its measurement record published alongside it where the underlying recording can be shared; archived sessions whose raw input is not in the repo are labeled archived-not-reproducible below.
+
+Toxicflow records crypto order books and trades accurately, then measures whether buying and selling pressure looks informed or harmful to other traders.
 
 
 <p align="center"><a href="https://faiyazenayet.github.io/toxicflow/docs/dashboard.html"><img src="docs/demo.gif?v=overview-20261112" alt="Toxicflow demo"></a></p>
