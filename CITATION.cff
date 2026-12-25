@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use toxicflow in your research, please cite it using the metadata below."
+title: toxicflow
+abstract: >-
+  Toxicflow records exchange order flow, reconstructs market state and
+  tests whether liquidity signals carry useful short-horizon
+  information, and traces how the mid-price responds to order-flow
+  shocks over the seconds after they land.
+type: software
+authors:
+  - given-names: Faiyaz
+    family-names: Hossain
+    alias: FaiyazEnayet
+repository-code: "https://github.com/FaiyazEnayet/toxicflow"
+license: Apache-2.0
+version: 1.4.0
+date-released: 2026-12-18
+keywords:
+  - order flow
+  - VPIN
+  - Kyle lambda
+  - order flow imbalance
+  - market microstructure
+  - BTCUSDT
