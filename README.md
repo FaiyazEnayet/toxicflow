@@ -15,11 +15,7 @@
   <a href="#run-locally"><img src="https://img.shields.io/badge/Run-Locally-202326?style=for-the-badge&labelColor=17191b" alt="Run Locally"></a>
 </p>
 
-Toxicflow records exchange order flow, reconstructs market state, tests whether liquidity signals carry useful short-horizon information, and traces how the mid-price responds to order-flow shocks over the seconds after they land.
-
-It captures crypto order books and trades accurately, then measures whether buying and selling pressure looks informed or harmful to other traders.
-
-Every signal is measured on real exchange data, using purged walk-forward evaluation, calibration checks, and baseline comparisons.
+Toxicflow records exchange order flow, reconstructs market state, tests whether liquidity signals carry useful short-horizon information, and traces how the mid-price responds to order-flow shocks over the seconds after they land. It captures crypto order books and trades accurately, then measures whether buying and selling pressure looks informed or harmful to other traders. Every signal is measured on real exchange data, using purged walk-forward evaluation, calibration checks, and baseline comparisons.
 
 
 <p align="center"><a href="https://faiyazenayet.github.io/toxicflow/docs/dashboard.html"><img src="docs/demo.gif?v=overview-20261112" alt="Toxicflow demo"></a></p>
