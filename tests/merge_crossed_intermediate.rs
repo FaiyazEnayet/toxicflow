@@ -19,16 +19,22 @@ fn ev(u: i64, bids: &[(f64, f64)], asks: &[(f64, f64)]) -> DepthEvent {
         event_ms: 1_700_000_000_000 + u * 100,
         u_first: u,
         u_last: u,
-        bids: bids.to_vec(),
-        asks: asks.to_vec(),
+        bids: bids
+            .iter()
+            .map(|(p, q)| ((p * 1e8).round() as i64, *q))
+            .collect(),
+        asks: asks
+            .iter()
+            .map(|(p, q)| ((p * 1e8).round() as i64, *q))
+            .collect(),
     }
 }
 
 fn snap(last_update_id: i64) -> SnapshotData {
     SnapshotData {
         last_update_id,
-        bids: vec![(100.0, 5.0), (99.9, 3.0)],
-        asks: vec![(100.1, 4.0), (100.2, 2.0)],
+        bids: vec![(10_000_000_000, 5.0), (9_990_000_000, 3.0)],
+        asks: vec![(10_010_000_000, 4.0), (10_020_000_000, 2.0)],
     }
 }
 
@@ -62,8 +68,8 @@ fn merge_refuses_a_crossed_intermediate_state() {
     // merges cleanly: the buffered events are stale against it.
     let fresh = SnapshotData {
         last_update_id: 102,
-        bids: vec![(100.2, 1.0), (100.0, 5.0)],
-        asks: vec![(100.3, 1.0)],
+        bids: vec![(10_020_000_000, 1.0), (10_000_000_000, 5.0)],
+        asks: vec![(10_030_000_000, 1.0)],
     };
     let outcome = sync.merge_snapshot_applied(&fresh, &mut quotes, &mut applied);
     assert_eq!(outcome, MergeOutcome::Synced { applied: 0 });

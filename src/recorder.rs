@@ -59,9 +59,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::booksync::{
-    parse_level_pair, BookSync, DepthEvent, DepthOutcome, MergeOutcome, SnapshotData,
-};
+use crate::booksync::{BookSync, DepthEvent, DepthOutcome, MergeOutcome, SnapshotData};
 use crate::metrics::{Quote, Trade};
 use crate::orderbook::OrderBook;
 use crate::storage::{self, JournalBatch, JournalCore, JournalRecord, JournalSink, StorageError};
@@ -101,8 +99,9 @@ impl Snapshot {
 
 /// Strict pair parsing: any malformed or non-finite value is an
 /// error. (The previous implementation silently substituted 0.0.)
+#[cfg(test)]
 fn parse_pair(v: &(String, String)) -> Result<(f64, f64), String> {
-    parse_level_pair(&v.0, &v.1)
+    crate::booksync::parse_level_pair(&v.0, &v.1)
 }
 
 /// Journal records keep f64 prices for format compatibility; exact
@@ -956,8 +955,8 @@ mod tests {
         let t0 = std::time::Instant::now();
         // 3-second deadline: without fail-fast this would take ~3s of
         // backoff retries; with fail-fast it returns in milliseconds.
-        let fresh = std::env::temp_dir()
-            .join(format!("toxicflow_bad_proxy_{}", std::process::id()));
+        let fresh =
+            std::env::temp_dir().join(format!("toxicflow_bad_proxy_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&fresh);
         let err = record_session("BTCUSDT", 0.05, fresh.to_str().unwrap())
             .await
@@ -1028,10 +1027,8 @@ mod tests {
 
     #[test]
     fn audit_p1_3_finish_failure_publishes_nothing_and_retry_preserves_records() {
-        let dir = std::env::temp_dir().join(format!(
-            "toxicflow_finish_retry_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("toxicflow_finish_retry_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.to_str().unwrap().to_string();
@@ -1049,7 +1046,10 @@ mod tests {
         };
         let err = publish_recorded_session(&mut s, &mut sink, "BTCUSDT", &out)
             .expect_err("journal finalization failure must fail the recording");
-        assert!(err.to_string().contains("synthetic sink failure"), "got {err}");
+        assert!(
+            err.to_string().contains("synthetic sink failure"),
+            "got {err}"
+        );
         assert!(sink.written.is_empty());
         assert!(!dir.join("meta.json").exists(), "no complete metadata");
         assert!(!dir.join("trades.parquet").exists());
@@ -1060,11 +1060,7 @@ mod tests {
         let meta = publish_recorded_session(&mut s, &mut sink, "BTCUSDT", &out).unwrap();
         assert_eq!(meta.n_quotes, 1);
         assert!(dir.join("meta.json").exists());
-        let entries: Vec<_> = sink
-            .written
-            .iter()
-            .flat_map(|b| b.entries.iter())
-            .collect();
+        let entries: Vec<_> = sink.written.iter().flat_map(|b| b.entries.iter()).collect();
         let kinds: Vec<&str> = entries.iter().map(|e| e.record.kind_str()).collect();
         assert_eq!(
             kinds,
@@ -1077,10 +1073,8 @@ mod tests {
 
     #[tokio::test]
     async fn audit_p1_4_second_record_into_occupied_dir_fails_untouched() {
-        let dir = std::env::temp_dir().join(format!(
-            "toxicflow_occupied_record_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("toxicflow_occupied_record_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("journal")).unwrap();
         std::fs::write(dir.join("meta.json"), b"first session meta").unwrap();
@@ -1103,5 +1097,4 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
-
 }

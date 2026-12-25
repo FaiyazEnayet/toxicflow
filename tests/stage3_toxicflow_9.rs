@@ -363,6 +363,7 @@ fn fixture_quote_rows(n: usize) -> Vec<Quote> {
         .map(|i| {
             let mid = 100.0 + (rng.next() - 0.5) * 0.4;
             Quote {
+                segment: 0,
                 time_ms: i as i64 * 100,
                 bid_px: mid - 0.05,
                 bid_sz: 1.0 + 9.0 * rng.next(),

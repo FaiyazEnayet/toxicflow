@@ -149,6 +149,7 @@ fn stage3_toxicflow_5_part_1_baseline_known_answer() {
     // Spreads: 0.02/100, 0.02/101, 0.04/100, 0.04/100 in bps.
     let quotes = vec![
         Quote {
+            segment: 0,
             time_ms: 0,
             bid_px: 99.99,
             bid_sz: 1.0,
@@ -156,6 +157,7 @@ fn stage3_toxicflow_5_part_1_baseline_known_answer() {
             ask_sz: 1.0,
         },
         Quote {
+            segment: 0,
             time_ms: 1000,
             bid_px: 100.99,
             bid_sz: 1.0,
@@ -163,6 +165,7 @@ fn stage3_toxicflow_5_part_1_baseline_known_answer() {
             ask_sz: 1.0,
         },
         Quote {
+            segment: 0,
             time_ms: 2000,
             bid_px: 99.98,
             bid_sz: 1.0,
@@ -170,6 +173,7 @@ fn stage3_toxicflow_5_part_1_baseline_known_answer() {
             ask_sz: 1.0,
         },
         Quote {
+            segment: 0,
             time_ms: 4000,
             bid_px: 99.98,
             bid_sz: 1.0,
@@ -214,6 +218,7 @@ fn stage3_toxicflow_5_part_1_baseline_known_answer() {
 
     // Rejections: crossed quote, decreasing timestamps, empty input.
     let crossed = vec![Quote {
+        segment: 0,
         time_ms: 0,
         bid_px: 101.0,
         bid_sz: 1.0,

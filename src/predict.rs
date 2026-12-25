@@ -6348,11 +6348,7 @@ mod tests {
                         });
                     }
                 } else {
-                    let qty = if i < 40 || i >= 126 {
-                        7.5
-                    } else {
-                        0.1
-                    };
+                    let qty = if !(40..126).contains(&i) { 7.5 } else { 0.1 };
                     trades.push(Trade {
                         time_ms: i * bar_ms + 100,
                         price: 100.0,

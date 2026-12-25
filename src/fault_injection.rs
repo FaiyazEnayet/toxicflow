@@ -252,8 +252,16 @@ pub fn build_clean_stream(n_events: usize, seed: u64) -> CleanStream {
     let mut rng = SeededRng::new(seed);
     let snapshot = SnapshotData {
         last_update_id: SNAPSHOT_ID,
-        bids: vec![(10_000_000_000, 5.0), (9_990_000_000, 3.0), (9_980_000_000, 2.0)],
-        asks: vec![(10_010_000_000, 4.0), (10_020_000_000, 2.0), (10_030_000_000, 1.0)],
+        bids: vec![
+            (10_000_000_000, 5.0),
+            (9_990_000_000, 3.0),
+            (9_980_000_000, 2.0),
+        ],
+        asks: vec![
+            (10_010_000_000, 4.0),
+            (10_020_000_000, 2.0),
+            (10_030_000_000, 1.0),
+        ],
     };
     let mut book = OrderBook::new();
     book.from_snapshot_ticks(&snapshot.bids, &snapshot.asks, snapshot.last_update_id);
@@ -342,12 +350,8 @@ pub fn inject_fault(stream: &CleanStream, spec: FaultSpec) -> Vec<DepthEvent> {
             } else {
                 &stream.after[spec.event_index - 1]
             };
-            let best_ask = pre
-                .asks
-                .iter()
-                .map(|(p, _)| *p)
-                .fold(f64::INFINITY, f64::min);
-            let cross_bid = best_ask + 0.05;
+            let best_ask = pre.asks.iter().map(|(p, _)| *p).fold(i64::MAX, i64::min);
+            let cross_bid = best_ask + 5_000_000;
             delivered[spec.event_index].bids = vec![(cross_bid, 1.0)];
         }
     }

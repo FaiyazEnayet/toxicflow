@@ -530,13 +530,19 @@ fn depth_json(
     })
 }
 
+fn ticks(lv: &[(f64, f64)]) -> Vec<(i64, f64)> {
+    lv.iter()
+        .map(|(p, q)| ((p * 1e8).round() as i64, *q))
+        .collect()
+}
+
 fn ev(u_first: i64, u_last: i64, bids: &[(f64, f64)], asks: &[(f64, f64)]) -> DepthEvent {
     DepthEvent {
         event_ms: 1_700_000_000_000 + u_first,
         u_first,
         u_last,
-        bids: bids.to_vec(),
-        asks: asks.to_vec(),
+        bids: ticks(bids),
+        asks: ticks(asks),
     }
 }
 
@@ -583,7 +589,7 @@ fn stage3_toxicflow_2_invalid_messages_never_parse_as_zero() {
     assert!(DepthEvent::from_json(&missing).is_err());
     // a well-formed event still parses, and a zero-qty removal is kept
     let ok = DepthEvent::from_json(&depth_json(101, 101, &[("100.0", "0")], &[])).unwrap();
-    assert_eq!(ok.bids, vec![(100.0, 0.0)]);
+    assert_eq!(ok.bids, vec![(10_000_000_000, 0.0)]);
 
     // snapshots validate the same way
     assert!(SnapshotData::from_pairs(-1, &[], &[]).is_err());
@@ -778,8 +784,8 @@ fn stage3_toxicflow_2_oracle_matches_every_committed_state() {
 
     let snap = SnapshotData {
         last_update_id: 0,
-        bids: s.init_bids.clone(),
-        asks: s.init_asks.clone(),
+        bids: ticks(&s.init_bids),
+        asks: ticks(&s.init_asks),
     };
     // buffer the first ten events, then merge the snapshot under them
     for e in &s.events[..10] {
@@ -818,13 +824,13 @@ fn stage3_toxicflow_2_live_and_record_paths_agree() {
 
         let snap = SnapshotData {
             last_update_id: 0,
-            bids: s.init_bids.clone(),
-            asks: s.init_asks.clone(),
+            bids: ticks(&s.init_bids),
+            asks: ticks(&s.init_asks),
         };
         let to_json = |e: &Event| {
             let pairs = |lv: &[(f64, f64)]| {
                 lv.iter()
-                    .map(|(p, q)| vec![p.to_string(), q.to_string()])
+                    .map(|(p, q)| vec![format!("{p:.2}"), q.to_string()])
                     .collect::<Vec<_>>()
             };
             serde_json::json!({

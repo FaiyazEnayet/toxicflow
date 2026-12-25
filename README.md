@@ -130,7 +130,7 @@ A November 2026 recording campaign adds twenty 4-hour BTCUSDT sessions (80 hours
 A small raw-to-report fixture lets anyone regenerate a report from recorded events without downloading a full session. `experiments/tf7_fixture/journal.jsonl` holds about 12 minutes of a real recorded BTCUSDT session (10,240 journal records: 2,975 trades and 7,263 depth updates), and `experiments/manifest.json` records its SHA256, the replay digest, the exact commands, and the mapping from each dashboard figure to the export arrays behind it. Three commands rebuild the report offline:
 
 ```
-cargo run --locked -- journal-to-session experiments/tf7_fixture/journal.jsonl runs/tf7_session
+cargo run --locked -- journal-to-session experiments/tf7_fixture/journal.jsonl runs/tf7_session --allow-legacy-gapped-join
 cargo run --locked -- export runs/tf7_session --out runs/tf7_dashboard_data
 python3 scripts/dashboard.py --data runs/tf7_dashboard_data --out runs/tf7_dashboard.html
 ```

@@ -162,6 +162,7 @@ fn p2_synth_session() -> (Vec<Quote>, Vec<Trade>) {
         let bq = 5.0 + if drift > 0.0 { 4.0 } else { rnd() };
         let aq = 5.0 + if drift < 0.0 { 4.0 } else { rnd() };
         quotes.push(Quote {
+            segment: 0,
             time_ms: t,
             bid_px: mid - 0.05,
             bid_sz: bq.max(0.5),

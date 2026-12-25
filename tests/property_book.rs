@@ -342,8 +342,8 @@ fn a3_oracle_matches_production_on_f64_path() {
 fn snap_data(last_update_id: i64) -> SnapshotData {
     SnapshotData {
         last_update_id,
-        bids: vec![(100.0, 5.0), (99.9, 3.0)],
-        asks: vec![(100.1, 4.0), (100.2, 2.0)],
+        bids: vec![(10_000_000_000, 5.0), (9_990_000_000, 3.0)],
+        asks: vec![(10_010_000_000, 4.0), (10_020_000_000, 2.0)],
     }
 }
 
@@ -352,8 +352,14 @@ fn depth_event(u_first: i64, u_last: i64, bids: &[(f64, f64)], asks: &[(f64, f64
         event_ms: 1_700_000_000_000 + u_first,
         u_first,
         u_last,
-        bids: bids.to_vec(),
-        asks: asks.to_vec(),
+        bids: bids
+            .iter()
+            .map(|(p, q)| ((p * 1e8).round() as i64, *q))
+            .collect(),
+        asks: asks
+            .iter()
+            .map(|(p, q)| ((p * 1e8).round() as i64, *q))
+            .collect(),
     }
 }
 
@@ -624,7 +630,7 @@ fn stale_snapshot_merge(
     snap: &SnapshotData,
 ) -> MergeOutcome {
     let mut cand = OracleBook::new();
-    cand.from_snapshot(&snap.bids, &snap.asks, snap.last_update_id);
+    cand.from_snapshot_ticks(&snap.bids, &snap.asks, snap.last_update_id);
     if cand.is_crossed() {
         return MergeOutcome::Refetch;
     }
@@ -636,9 +642,9 @@ fn stale_snapshot_merge(
         }
         let r = if first_live {
             first_live = false;
-            cand.apply_diff_baseline(e.u_first, e.u_last, &e.bids, &e.asks)
+            cand.apply_diff_baseline_ticks(e.u_first, e.u_last, &e.bids, &e.asks)
         } else {
-            cand.apply_diff(e.u_first, e.u_last, &e.bids, &e.asks)
+            cand.apply_diff_ticks(e.u_first, e.u_last, &e.bids, &e.asks)
         };
         match r {
             SyncResult::Applied => applied += 1,
@@ -661,13 +667,13 @@ fn partial_commit_merge(
     buffer: &[DepthEvent],
     snap: &SnapshotData,
 ) -> MergeOutcome {
-    book.from_snapshot(&snap.bids, &snap.asks, snap.last_update_id);
+    book.from_snapshot_ticks(&snap.bids, &snap.asks, snap.last_update_id);
     let mut applied = 0usize;
     for e in buffer {
         if e.u_last <= snap.last_update_id {
             continue;
         }
-        match book.apply_diff(e.u_first, e.u_last, &e.bids, &e.asks) {
+        match book.apply_diff_ticks(e.u_first, e.u_last, &e.bids, &e.asks) {
             SyncResult::Applied => applied += 1,
             SyncResult::Stale => {}
             SyncResult::Gap => break, // keeps the partial application

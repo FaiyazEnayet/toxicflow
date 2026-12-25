@@ -65,13 +65,20 @@ type ReferenceTouch = (i64, i64, (f64, f64, f64, f64));
 
 /// The clean touch sequence from the independent reference book:
 /// (event time, update id, touch) per event.
+fn f64_levels(lv: &[(i64, f64)]) -> Vec<(f64, f64)> {
+    lv.iter().map(|(t, q)| (*t as f64 / 1e8, *q)).collect()
+}
+
 fn reference_touches(seed: u64) -> Vec<ReferenceTouch> {
     let stream = toxicflow::fault_injection::build_clean_stream(N_EVENTS, seed);
     let mut book = ReferenceBook::default();
-    book.apply(&stream.snapshot.bids, &stream.snapshot.asks);
+    book.apply(
+        &f64_levels(&stream.snapshot.bids),
+        &f64_levels(&stream.snapshot.asks),
+    );
     let mut out = Vec::new();
     for ev in &stream.events {
-        book.apply(&ev.bids, &ev.asks);
+        book.apply(&f64_levels(&ev.bids), &f64_levels(&ev.asks));
         if let Some(t) = book.touch() {
             out.push((ev.event_ms, ev.u_last, t));
         }

@@ -22,7 +22,7 @@ fn ev(u: i64, qty: f64) -> DepthEvent {
         event_ms: 1_700_000_000_000 + u * 100,
         u_first: u,
         u_last: u,
-        bids: vec![(100.0, qty)],
+        bids: vec![(10_000_000_000, qty)],
         asks: Vec::new(),
     }
 }
@@ -30,8 +30,8 @@ fn ev(u: i64, qty: f64) -> DepthEvent {
 fn snap() -> SnapshotData {
     SnapshotData {
         last_update_id: 100,
-        bids: vec![(100.0, 5.0), (99.9, 3.0)],
-        asks: vec![(100.1, 4.0), (100.2, 2.0)],
+        bids: vec![(10_000_000_000, 5.0), (9_990_000_000, 3.0)],
+        asks: vec![(10_010_000_000, 4.0), (10_020_000_000, 2.0)],
     }
 }
 

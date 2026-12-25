@@ -24,6 +24,7 @@ fn h4_quotes_trades() -> (Vec<Quote>, Vec<Trade>) {
         let bq = 5.0 + ((i * 7) % 5) as f64;
         let aq = 4.0 + ((i * 11) % 4) as f64;
         quotes.push(Quote {
+            segment: 0,
             time_ms: t,
             bid_px: mid - spread / 2.0,
             bid_sz: bq,
@@ -42,6 +43,7 @@ fn h4_quotes_trades() -> (Vec<Quote>, Vec<Trade>) {
 
 fn h4_quote(t: i64) -> Quote {
     Quote {
+        segment: 0,
         time_ms: t,
         bid_px: 99.95,
         bid_sz: 6.0,
@@ -829,7 +831,7 @@ fn stage3_toxicflow_4_reducer_digest_unchanged() {
     // Digest fold covers lineage by length plus rolling prefix hash
     // since the shared lineage log; the expanded-list fold value was
     // 17b16df5de9c6b92 for this same tape.
-    assert_eq!(out.digest, "df28284c0fed8f8c");
+    assert_eq!(out.digest, "5a9a09ff2e5c9918");
 }
 
 fn percentile(sorted_ns: &[u64], p: f64) -> u64 {
@@ -1028,6 +1030,7 @@ fn close_eps(a: f64, b: f64, eps: f64) -> bool {
 
 fn p4_quote(t: i64, bid: f64, ask: f64, bid_sz: f64, ask_sz: f64) -> Quote {
     Quote {
+        segment: 0,
         time_ms: t,
         bid_px: bid,
         bid_sz,

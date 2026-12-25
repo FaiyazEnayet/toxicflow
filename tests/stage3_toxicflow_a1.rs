@@ -219,9 +219,10 @@ fn a1_crossed_book_yields_no_signal_and_logs_l2_unavailable() {
 fn a1_engine_matches_reference_reducer_on_fixture() {
     let path = std::path::Path::new("experiments/tf7_fixture/journal.jsonl");
     let records = storage::load_journal_jsonl(path).expect("fixture journal loads");
-    let outcome = replay(&records);
+    let outcome = toxicflow::replay::replay_with_mode(&records, storage::JoinMode::LegacyDegraded);
     let (ref_trades, ref_quotes) =
-        storage::reconstruct_session(&records).expect("reference reducer accepts the fixture");
+        storage::reconstruct_session_with_mode(&records, storage::JoinMode::LegacyDegraded)
+            .expect("reference reducer accepts the fixture in explicit legacy mode");
     assert_eq!(outcome.trades, ref_trades);
     assert_eq!(outcome.quotes, ref_quotes);
     // The fixture journal is one clean session: valid at the end, no
@@ -235,7 +236,7 @@ fn a1_engine_matches_reference_reducer_on_fixture() {
     assert_eq!(outcome.resyncs[0].end_seq, Some(1));
     assert_lineage_earlier(&outcome);
     // Replaying the same records twice gives the same digest.
-    let again = replay(&records);
+    let again = toxicflow::replay::replay_with_mode(&records, storage::JoinMode::LegacyDegraded);
     assert_eq!(outcome.digest, again.digest);
 }
 
@@ -246,7 +247,7 @@ fn a1_two_clean_processes_agree_on_fixture_digest() {
     let mut digests = Vec::new();
     for _ in 0..2 {
         let out = Command::new(exe)
-            .args(["replay", "--journal", journal])
+            .args(["replay", "--journal", journal, "--allow-legacy-gapped-join"])
             .output()
             .expect("replay command runs");
         assert!(

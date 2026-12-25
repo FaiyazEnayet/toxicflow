@@ -96,7 +96,15 @@ enum Cmd {
     /// Rebuild a session directory (trades and quotes) from a journal
     /// fixture in JSON-lines form, so the existing export command can
     /// regenerate the report offline from raw recorded events.
-    JournalToSession { journal: String, out: String },
+    JournalToSession {
+        journal: String,
+        out: String,
+        /// Accept a legacy journal whose first depth update after a
+        /// snapshot skips missing bridging updates (pre-bridging
+        /// recordings such as the tf7 fixture). Strict by default.
+        #[arg(long)]
+        allow_legacy_gapped_join: bool,
+    },
     /// Replay a journal fixture in JSON-lines form through the typed
     /// as-of event-sourced engine: print the replay digest, the
     /// validity at the end, the resync intervals, and every L2
@@ -106,6 +114,9 @@ enum Cmd {
         /// Fixture journal to replay.
         #[arg(long)]
         journal: String,
+        /// Accept a legacy gapped snapshot join; strict by default.
+        #[arg(long)]
+        allow_legacy_gapped_join: bool,
     },
     /// Validate a recorded session journal directory: segment
     /// SHA-256 hashes and row counts for the capture log, payload
@@ -232,8 +243,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             window,
             bucket_btc,
         } => export_session(&dir, &out, buckets, window, bucket_btc)?,
-        Cmd::JournalToSession { journal, out } => journal_to_session(&journal, &out)?,
-        Cmd::Replay { journal } => replay_journal(&journal)?,
+        Cmd::JournalToSession {
+            journal,
+            out,
+            allow_legacy_gapped_join,
+        } => journal_to_session(&journal, &out, allow_legacy_gapped_join)?,
+        Cmd::Replay {
+            journal,
+            allow_legacy_gapped_join,
+        } => replay_journal(&journal, allow_legacy_gapped_join)?,
         Cmd::ValidateJournal { dir } => validate_journal(&dir)?,
         Cmd::Monitor {
             journal,
@@ -679,9 +697,14 @@ fn monitor(
 /// the replay digest, the end validity, the resync intervals, and the
 /// L2 unavailability log. The digest line is first and stable: two
 /// clean runs on the same journal print the same digest.
-fn replay_journal(journal: &str) -> Result<(), Box<dyn Error>> {
+fn replay_journal(journal: &str, allow_legacy_gapped_join: bool) -> Result<(), Box<dyn Error>> {
     let records = storage::load_journal_jsonl(std::path::Path::new(journal))?;
-    let outcome = replay::replay(&records);
+    let mode = if allow_legacy_gapped_join {
+        storage::JoinMode::LegacyDegraded
+    } else {
+        storage::JoinMode::Strict
+    };
+    let outcome = replay::replay_with_mode(&records, mode);
     println!("digest: {}", outcome.digest);
     println!(
         "replay: {} records, {} touch features, {} imbalance features, {} trades, {} quotes, {} resync intervals, {} features while invalid, validity: {}, source_complete: {}",
@@ -737,7 +760,11 @@ fn validate_journal(dir: &str) -> Result<(), Box<dyn Error>> {
 /// the journal into trades and quotes and write the same parquet files
 /// a live recording writes, plus a meta file naming the journal the
 /// session came from. The rebuilt directory feeds `export` unchanged.
-fn journal_to_session(journal: &str, out: &str) -> Result<(), Box<dyn Error>> {
+fn journal_to_session(
+    journal: &str,
+    out: &str,
+    allow_legacy_gapped_join: bool,
+) -> Result<(), Box<dyn Error>> {
     let records = storage::load_journal_jsonl(std::path::Path::new(journal))?;
     let digest = storage::journal_digest(&records);
     let symbol = records
@@ -747,7 +774,12 @@ fn journal_to_session(journal: &str, out: &str) -> Result<(), Box<dyn Error>> {
             _ => None,
         })
         .unwrap_or_else(|| "BTCUSDT".to_string());
-    let (trades, quotes) = storage::reconstruct_session(&records)?;
+    let mode = if allow_legacy_gapped_join {
+        storage::JoinMode::LegacyDegraded
+    } else {
+        storage::JoinMode::Strict
+    };
+    let (trades, quotes) = storage::reconstruct_session_with_mode(&records, mode)?;
     if trades.is_empty() || quotes.is_empty() {
         return Err("empty session".into());
     }
@@ -782,12 +814,7 @@ fn journal_to_session(journal: &str, out: &str) -> Result<(), Box<dyn Error>> {
 /// boundary, which `bar_status` also marks unobserved) as if it
 /// were the horizon return of bar `i`. The dashboard drops NaN
 /// forward returns, so a missing stretch contributes no point.
-fn forward_return_bps(
-    mids: &[f64],
-    observed: &[bool],
-    i: usize,
-    horizon_bars: usize,
-) -> f64 {
+fn forward_return_bps(mids: &[f64], observed: &[bool], i: usize, horizon_bars: usize) -> f64 {
     let Some(end) = i.checked_add(horizon_bars) else {
         return f64::NAN;
     };
@@ -905,15 +932,7 @@ fn export_session(
                 let fwd = forward_return_bps(&mids, &observed, i, 3);
                 format!(
                     "{},{:.4},{:.2},{:.4},{:+.4},{:.4},{},{},{}",
-                    b.0,
-                    b.1,
-                    b.2,
-                    b.3,
-                    b.4,
-                    signed[i],
-                    fwd,
-                    observed[i] as u8,
-                    bar_segment[i]
+                    b.0, b.1, b.2, b.3, b.4, signed[i], fwd, observed[i] as u8, bar_segment[i]
                 )
             })
             .collect::<Vec<_>>(),

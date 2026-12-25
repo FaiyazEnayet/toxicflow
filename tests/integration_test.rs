@@ -85,7 +85,7 @@ fn full_pipeline_toxic_second_half() {
         .windows(2)
         .map(|w| FlowBar {
             time_ms: w[1].0,
-            signed_vol: 0.1,
+            signed_vol: w[1].1,
             dmid: w[1].2 - w[0].2,
             gap_before: false,
         })

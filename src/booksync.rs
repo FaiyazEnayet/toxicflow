@@ -69,9 +69,9 @@ pub fn parse_level_pair(price: &str, qty: &str) -> Result<(f64, f64), String> {
 /// `orderbook::decimal_to_ticks`), so a price exact in decimal lands
 /// on its true tick instead of one tick off through `f64`; with a
 /// filter the price must also be an exact multiple of the tick size.
-/// The quantity string is validated exactly (at most eight
-/// fractional digits, non-negative, and under a filter an exact
-/// multiple of the lot step and at least the minimum quantity).
+/// The quantity must be finite and non-negative; under a filter it
+/// is additionally validated exactly (at most eight fractional
+/// digits, an exact multiple of the lot step, at least the minimum).
 /// Returns (price ticks, quantity as an `f64` magnitude). Any
 /// failure is an error, never a zero.
 pub fn parse_level_pair_ticks(
@@ -83,14 +83,24 @@ pub fn parse_level_pair_ticks(
         Some(f) => f.to_ticks_decimal(price).map_err(|e| e.to_string())?,
         None => decimal_to_ticks(price).map_err(|e| e.to_string())?,
     };
-    let scaled = decimal_qty_to_scaled(qty).map_err(|e| e.to_string())?;
-    if scaled < 0 {
+    if let Some(f) = filter {
+        let scaled = decimal_qty_to_scaled(qty).map_err(|e| e.to_string())?;
+        if scaled < 0 {
+            return Err(format!("quantity {qty:?} is not finite and non-negative"));
+        }
+        f.check_qty_decimal(qty).map_err(|e| e.to_string())?;
+        return Ok((ticks, scaled as f64 / 1e8));
+    }
+    // Without a lot filter the quantity is a magnitude, not an
+    // identity: parse it as f64 (finite, non-negative) while the
+    // price above stays exact in ticks.
+    let q: f64 = qty
+        .parse()
+        .map_err(|_| format!("quantity {qty:?} is not a number"))?;
+    if !q.is_finite() || q < 0.0 {
         return Err(format!("quantity {qty:?} is not finite and non-negative"));
     }
-    if let Some(f) = filter {
-        f.check_qty_decimal(qty).map_err(|e| e.to_string())?;
-    }
-    Ok((ticks, scaled as f64 / 1e8))
+    Ok((ticks, q))
 }
 
 /// Parse the `b`/`a` level arrays of a depth message exactly, as

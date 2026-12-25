@@ -367,11 +367,7 @@ impl Monitor {
     /// monitor bar grid (see `validate_monitor_contract`). The
     /// CLI path uses this through `run_monitor_checked`; `new`
     /// remains for callers that have already validated.
-    pub fn try_new(
-        model: ReadOnlyModel,
-        drift_margin: f64,
-        bar_ms: i64,
-    ) -> Result<Self, String> {
+    pub fn try_new(model: ReadOnlyModel, drift_margin: f64, bar_ms: i64) -> Result<Self, String> {
         validate_monitor_contract(&model, bar_ms)?;
         Ok(Self::new(model, drift_margin))
     }
@@ -628,8 +624,8 @@ pub fn run_monitor_checked(
 
     let rows = build_dataset(&outcome.quotes, &outcome.trades, bar_ms, model.horizon_bars)
         .unwrap_or_default();
-    let mut monitor = Monitor::try_new(model.clone(), drift_margin, bar_ms)
-        .expect("contract validated at entry");
+    let mut monitor =
+        Monitor::try_new(model.clone(), drift_margin, bar_ms).expect("contract validated at entry");
     for (i, row) in rows.iter().enumerate() {
         monitor.observe_row(i, row);
         monitor.mature_up_to(&rows[..=i]);

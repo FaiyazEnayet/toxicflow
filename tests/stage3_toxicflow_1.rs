@@ -33,6 +33,7 @@ fn repo_path(rel: &str) -> PathBuf {
 /// One quote per 10s bar at a scripted mid, constant one-tick spread.
 fn quote(time_ms: i64, mid: f64) -> Quote {
     Quote {
+        segment: 0,
         time_ms,
         bid_px: mid - 0.05,
         bid_sz: 5.0,
@@ -230,6 +231,7 @@ fn stage3_toxicflow_1_crossed_quotes() {
     let mut quotes = bar_quotes(&vec![100.0; 40]);
     for i in 40..45 {
         quotes.push(Quote {
+            segment: 0,
             time_ms: i as i64 * 10_000 + 1_000,
             bid_px: 100.10,
             bid_sz: 5.0,
@@ -410,6 +412,7 @@ fn synth_quotes(n: usize) -> Vec<Quote> {
         let bq = 5.0 + if drift > 0.0 { 4.0 } else { rnd() };
         let aq = 5.0 + if drift < 0.0 { 4.0 } else { rnd() };
         quotes.push(Quote {
+            segment: 0,
             time_ms: t,
             bid_px: mid - 0.05,
             bid_sz: bq.max(0.5),

@@ -159,9 +159,9 @@ impl InvalidReason {
             InvalidReason::BackwardsTimestamp {
                 previous_ms,
                 found_ms,
-            } => format!(
-                "timestamp {found_ms} goes backwards from previous timestamp {previous_ms}"
-            ),
+            } => {
+                format!("timestamp {found_ms} goes backwards from previous timestamp {previous_ms}")
+            }
             InvalidReason::IncompleteSource { dropped } => {
                 format!("journal overflow: {dropped} records dropped; source is incomplete")
             }
@@ -498,6 +498,8 @@ pub struct ReplayEngine {
     prev_trade_time_ms: Option<i64>,
     source_complete: bool,
     overflow_dropped: u64,
+    join_mode: crate::storage::JoinMode,
+    just_snapshot: bool,
     touches: Vec<TouchFeature>,
     imbalances: Vec<ImbalanceFeature>,
     trades: Vec<Trade>,
@@ -528,6 +530,8 @@ impl ReplayEngine {
             prev_trade_time_ms: None,
             source_complete: true,
             overflow_dropped: 0,
+            join_mode: crate::storage::JoinMode::Strict,
+            just_snapshot: false,
             touches: Vec::new(),
             imbalances: Vec::new(),
             trades: Vec::new(),
@@ -537,6 +541,14 @@ impl ReplayEngine {
             features_while_invalid: 0,
             records_applied: 0,
         }
+    }
+
+    /// Engine with an explicit snapshot-join policy. Strict is the
+    /// default; LegacyDegraded only for pre-bridging journals.
+    pub fn with_join_mode(join_mode: crate::storage::JoinMode) -> Self {
+        let mut e = Self::new();
+        e.join_mode = join_mode;
+        e
     }
 
     pub fn validity(&self) -> &Validity {
@@ -635,6 +647,7 @@ impl ReplayEngine {
                 }
                 self.book = cand;
                 self.synced = true;
+                self.just_snapshot = true;
                 self.validity = Validity::Valid;
                 self.lineage_log = Arc::new(LineageLog::with_first(seq));
                 self.close_resync(seq);
@@ -658,8 +671,10 @@ impl ReplayEngine {
                         return;
                     }
                 }
-                self.prev_depth_time_ms =
-                    Some(self.prev_depth_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
+                self.prev_depth_time_ms = Some(
+                    self.prev_depth_time_ms
+                        .map_or(*time_ms, |p| p.max(*time_ms)),
+                );
                 if !self.synced {
                     self.log.push(format!(
                         "L2 unavailable: depth update before first snapshot (seq {seq})"
@@ -677,7 +692,14 @@ impl ReplayEngine {
                 // after a snapshot starts past it, so missing update
                 // ids at the join invalidate like any other gap.
                 let mut cand = self.book.clone();
-                let outcome = cand.apply_diff(*u_first, *u_last, bids, asks);
+                let outcome = if self.join_mode == crate::storage::JoinMode::LegacyDegraded
+                    && self.just_snapshot
+                {
+                    cand.apply_diff_baseline(*u_first, *u_last, bids, asks)
+                } else {
+                    cand.apply_diff(*u_first, *u_last, bids, asks)
+                };
+                self.just_snapshot = false;
                 match outcome {
                     SyncResult::Applied => {
                         if cand.is_crossed() {
@@ -720,8 +742,7 @@ impl ReplayEngine {
                         ));
                         if matches!(
                             self.validity,
-                            Validity::Valid
-                                | Validity::Invalid(InvalidReason::AwaitingSnapshot)
+                            Validity::Valid | Validity::Invalid(InvalidReason::AwaitingSnapshot)
                         ) {
                             self.invalidate(
                                 seq,
@@ -734,8 +755,10 @@ impl ReplayEngine {
                         return;
                     }
                 }
-                self.prev_trade_time_ms =
-                    Some(self.prev_trade_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
+                self.prev_trade_time_ms = Some(
+                    self.prev_trade_time_ms
+                        .map_or(*time_ms, |p| p.max(*time_ms)),
+                );
                 self.trades.push(Trade {
                     time_ms: *time_ms,
                     price: *price,
@@ -754,10 +777,7 @@ impl ReplayEngine {
                 // Continuous depth after the overflow does not
                 // restore validity, and even a snapshot restores
                 // only book validity, never source completeness.
-                self.invalidate(
-                    seq,
-                    InvalidReason::IncompleteSource { dropped: *dropped },
-                );
+                self.invalidate(seq, InvalidReason::IncompleteSource { dropped: *dropped });
             }
             JournalRecord::SessionEnd { .. } => {}
         }
@@ -844,7 +864,16 @@ impl ReplayEngine {
 
 /// Replay a whole journal in sequence order.
 pub fn replay(records: &[JournalRecord]) -> ReplayOutcome {
-    let mut engine = ReplayEngine::new();
+    replay_with_mode(records, crate::storage::JoinMode::Strict)
+}
+
+/// Replay with an explicit snapshot-join policy; see
+/// `storage::JoinMode`. Strict unless the caller opts in.
+pub fn replay_with_mode(
+    records: &[JournalRecord],
+    join_mode: crate::storage::JoinMode,
+) -> ReplayOutcome {
+    let mut engine = ReplayEngine::with_join_mode(join_mode);
     for (seq, record) in records.iter().enumerate() {
         engine.apply(seq as u64, record);
     }
@@ -1197,10 +1226,7 @@ mod tests {
                 "crossed snapshot",
                 vec![start(), crossed_snap, depth(1_700_000_000_000, 101, 101)],
             ),
-            (
-                "crossed diff",
-                vec![start(), wide_snap, crossing_depth],
-            ),
+            ("crossed diff", vec![start(), wide_snap, crossing_depth]),
             (
                 "equal terminal update id",
                 vec![
@@ -1284,5 +1310,4 @@ mod tests {
         assert_eq!(touch_segments, vec![0, 1]);
         assert!(matches!(out.validity, Validity::Valid));
     }
-
 }

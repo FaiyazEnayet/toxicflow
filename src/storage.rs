@@ -1188,8 +1188,7 @@ pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
                         depth_time_ok = false;
                     }
                 }
-                prev_depth_time_ms =
-                    Some(prev_depth_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
+                prev_depth_time_ms = Some(prev_depth_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
                 if *u_first < 1 || *u_last < *u_first {
                     violations.push(format!(
                         "seq {seq}: depth update id range [{u_first}, {u_last}] is out of order"
@@ -1271,8 +1270,7 @@ pub fn validate_journal_records(records: &[JournalRecord]) -> Vec<String> {
                         ));
                     }
                 }
-                prev_trade_time_ms =
-                    Some(prev_trade_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
+                prev_trade_time_ms = Some(prev_trade_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
                 if !price.is_finite() || *price <= 0.0 {
                     violations.push(format!("seq {seq}: trade price {price} is not positive"));
                 }
@@ -1572,14 +1570,37 @@ pub fn load_journal_jsonl(path: &Path) -> Result<Vec<JournalRecord>, StorageErro
 /// Quotes carry the acquisition segment: segment 0 from the first
 /// snapshot, incremented at each later snapshot, so quotes after a
 /// resync never share a segment with quotes before it.
+/// Snapshot-join policy for journal reconstruction and replay.
+/// Strict is the default everywhere: the first depth update after a
+/// snapshot must straddle it, so missing bridging updates reject.
+/// LegacyDegraded is an explicit opt-in for journals recorded
+/// before bridging updates were journaled; it takes a gapped first
+/// update after a snapshot as the new baseline and can therefore
+/// carry stale levels the missing updates would have deleted. It
+/// never relaxes mid-stream gaps or any other invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JoinMode {
+    #[default]
+    Strict,
+    LegacyDegraded,
+}
+
 pub fn reconstruct_session(
     records: &[JournalRecord],
+) -> Result<(Vec<Trade>, Vec<Quote>), StorageError> {
+    reconstruct_session_with_mode(records, JoinMode::Strict)
+}
+
+pub fn reconstruct_session_with_mode(
+    records: &[JournalRecord],
+    join_mode: JoinMode,
 ) -> Result<(Vec<Trade>, Vec<Quote>), StorageError> {
     use crate::orderbook::{OrderBook, SyncResult};
     let mut book = OrderBook::new();
     let mut synced = false;
     let mut segment: u32 = 0;
     let mut snapshots_seen: u64 = 0;
+    let mut just_snapshot = false;
     let mut prev_depth_time_ms: Option<i64> = None;
     let mut prev_trade_time_ms: Option<i64> = None;
     let mut trades = Vec::new();
@@ -1612,6 +1633,7 @@ pub fn reconstruct_session(
                 }
                 book = cand;
                 synced = true;
+                just_snapshot = true;
             }
             JournalRecord::Depth {
                 time_ms,
@@ -1638,13 +1660,18 @@ pub fn reconstruct_session(
                         });
                     }
                 }
-                prev_depth_time_ms =
-                    Some(prev_depth_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
+                prev_depth_time_ms = Some(prev_depth_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
                 // Apply to a candidate first: a diff that would cross
                 // the book must not commit. There is no baseline
                 // retry after a snapshot; a gap at the join rejects.
                 let mut cand = book.clone();
-                match cand.apply_diff(*u_first, *u_last, bids, asks) {
+                let outcome = if join_mode == JoinMode::LegacyDegraded && just_snapshot {
+                    cand.apply_diff_baseline(*u_first, *u_last, bids, asks)
+                } else {
+                    cand.apply_diff(*u_first, *u_last, bids, asks)
+                };
+                just_snapshot = false;
+                match outcome {
                     SyncResult::Applied => {
                         if cand.is_crossed() {
                             return Err(StorageError::InvalidValue {
@@ -1702,8 +1729,7 @@ pub fn reconstruct_session(
                         });
                     }
                 }
-                prev_trade_time_ms =
-                    Some(prev_trade_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
+                prev_trade_time_ms = Some(prev_trade_time_ms.map_or(*time_ms, |p| p.max(*time_ms)));
                 trades.push(Trade {
                     time_ms: *time_ms,
                     price: *price,
@@ -2236,7 +2262,12 @@ mod tests {
         }
     }
 
-    fn audit_depth(time_ms: i64, u_first: i64, u_last: i64, bids: Vec<(f64, f64)>) -> JournalRecord {
+    fn audit_depth(
+        time_ms: i64,
+        u_first: i64,
+        u_last: i64,
+        bids: Vec<(f64, f64)>,
+    ) -> JournalRecord {
         JournalRecord::Depth {
             time_ms,
             u_first,
@@ -2432,5 +2463,4 @@ mod tests {
         assert!(JournalFileSink::create(&dir.join("fresh")).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
-
 }

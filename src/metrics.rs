@@ -639,11 +639,7 @@ fn ols_from_sums(n: usize, sx: f64, sy: f64, sxx: f64, sxy: f64, syy: f64) -> Op
     let cyy = syy - sy * sy / nf;
     let x_scale = sxx.abs().max(sx * sx / nf);
     let y_scale = syy.abs().max(sy * sy / nf);
-    if !cxx.is_finite()
-        || !cyy.is_finite()
-        || cxx <= 1e-12 * x_scale
-        || cyy <= 1e-12 * y_scale
-    {
+    if !cxx.is_finite() || !cyy.is_finite() || cxx <= 1e-12 * x_scale || cyy <= 1e-12 * y_scale {
         return None;
     }
     let lambda = cxy / cxx;

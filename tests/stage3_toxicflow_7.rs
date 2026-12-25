@@ -17,7 +17,7 @@ use toxicflow::event_time::{
     P7_PILOT_TRADE_QTY_BTC, P7_QUOTE_EVENT_HORIZONS, P7_TRAIN_FRACTION, P7_VOLUME_HORIZONS_BTC,
 };
 use toxicflow::metrics::{Quote, Trade};
-use toxicflow::storage::{journal_digest, load_journal_jsonl, reconstruct_session};
+use toxicflow::storage::{journal_digest, load_journal_jsonl};
 
 /// The experiment manifest, embedded at compile time so the tests work
 /// no matter which directory the test binary runs from.
@@ -236,8 +236,11 @@ fn stage3_toxicflow_7_reconstruction_matches_recorded_session() {
     let m = manifest();
     let records = load_journal_jsonl(&repo_path("experiments/tf7_fixture/journal.jsonl"))
         .expect("fixture journal must load");
-    let (trades, quotes) =
-        reconstruct_session(&records).expect("fixture journal must reconstruct a session");
+    let (trades, quotes) = toxicflow::storage::reconstruct_session_with_mode(
+        &records,
+        toxicflow::storage::JoinMode::LegacyDegraded,
+    )
+    .expect("fixture journal must reconstruct a session in explicit legacy mode");
     let recon = &m["fixture"]["reconstruction"];
     assert_eq!(
         trades.len(),
@@ -346,6 +349,7 @@ fn stage3_toxicflow_7_clean_checkout_regenerates_report() {
                 .to_str()
                 .unwrap(),
             session.to_str().unwrap(),
+            "--allow-legacy-gapped-join",
         ])
         .status()
         .expect("journal-to-session must run");
@@ -562,6 +566,7 @@ fn stage3_toxicflow_7_p7_labels_read_only_their_own_horizon() {
         while t < upto_ms {
             let mid = 100.0 + (t / 10_000) as f64;
             out.push(Quote {
+                segment: 0,
                 time_ms: t,
                 bid_px: mid - 0.01,
                 bid_sz: 1.0,

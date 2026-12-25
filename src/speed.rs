@@ -6596,7 +6596,11 @@ mod tests {
         assert!(fixed.observed[..30].iter().all(|o| *o));
         assert!(fixed.observed[30..=60].iter().all(|o| !*o));
         assert!(fixed.observed[61..].iter().all(|o| *o));
-        assert!((fixed.ofi[60] - 0.9).abs() < 1e-9, "fixed {}", fixed.ofi[60]);
+        assert!(
+            (fixed.ofi[60] - 0.9).abs() < 1e-9,
+            "fixed {}",
+            fixed.ofi[60]
+        );
         assert_eq!(fixed.ofi[60].to_bits(), fixed_rw.ofi[60].to_bits());
         assert_eq!(fixed.observed, fixed_rw.observed);
 
@@ -6611,7 +6615,11 @@ mod tests {
             "only the recovery block is masked"
         );
         assert_eq!(segments_of(&event.observed), vec![(0, 30), (31, 60)]);
-        assert!((event.ofi[30] - 0.9).abs() < 1e-9, "event {}", event.ofi[30]);
+        assert!(
+            (event.ofi[30] - 0.9).abs() < 1e-9,
+            "event {}",
+            event.ofi[30]
+        );
         assert_eq!(event.ofi[30].to_bits(), event_rw.ofi[30].to_bits());
         assert_eq!(event.mid[30].to_bits(), event_rw.mid[30].to_bits());
         assert_eq!(event.observed, event_rw.observed);
@@ -6620,8 +6628,7 @@ mod tests {
         let (price, vofi, vobs, _vol) =
             build_volume_clock_series_observed(&trades, &quotes, 90).expect("volume clock");
         let (price_rw, vofi_rw, vobs_rw, _vol_rw) =
-            build_volume_clock_series_observed(&trades_rw, &quotes_rw, 90)
-                .expect("volume clock");
+            build_volume_clock_series_observed(&trades_rw, &quotes_rw, 90).expect("volume clock");
         assert_eq!(price.len(), 90);
         assert!(!vobs[45], "first post-recovery bucket must be masked");
         assert_eq!(vobs.iter().filter(|o| !**o).count(), 1);

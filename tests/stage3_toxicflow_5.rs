@@ -317,6 +317,7 @@ fn stage3_toxicflow_5_flow_bars_known_answer() {
     // Quotes at 0s, 10s, 20s, 40s: the 30s bar is empty and the 40s
     // bar follows a hole, so both carry gap_before.
     let q = |t: i64, mid: f64| Quote {
+        segment: 0,
         time_ms: t,
         bid_px: mid - 0.05,
         bid_sz: 5.0,
@@ -431,6 +432,7 @@ fn toxic_session() -> (Vec<Quote>, Vec<Trade>) {
         let informed = i > 300;
         let dir = if informed { 1.0 } else { 0.0 };
         quotes.push(Quote {
+            segment: 0,
             time_ms: t,
             bid_px: mid - 0.05,
             bid_sz: 5.0,
