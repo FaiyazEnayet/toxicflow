@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+### Added
+- Reusable intermediates for parameter sweeps (`src/sweep.rs`, `examples/sweep_bench.rs`). `SweepIntermediates` builds each expensive intermediate once and reuses it across a sweep grid: per-event OFI once from the quotes, equal-volume buckets cached per bucket count and shared by every VPIN window over that count, and OFI bars and flow bars cached per bar length and shared by every lambda window over that length. Every cached result comes from the same public metric functions a direct caller uses, so sweep values are identical to direct computation, verified exactly across bucket counts, VPIN windows, bar lengths and lambda windows on a fixture with a mid-session resync segment. The cache is keyed to a fingerprint of the exact trades and quotes: `refresh` drops every cached intermediate and rebuilds when the input changes, so a new resync segment is never priced from a stale cache, and the segment boundary itself contributes no OFI. `run_sweep` evaluates a whole grid and returns one summary row per point. On the deterministic synthetic benchmark session (200,000 trades, 200,000 quotes, 48 grid points: 3 bucket counts by 8 VPIN windows plus 3 bar lengths by 8 lambda windows), direct recomputation took 200.3 ms and reusable intermediates took 63.9 ms, a 3.13x speedup with identical row summaries on all 48 points; the session is synthetic and ranks the two sweep strategies, it is not a market finding. Frozen November protocols, results and sealed slots are untouched. Test count: 532 -> 536. No version bump.
 
 ## [v1.5.0] - 2026-12-25
 ### Fixed
