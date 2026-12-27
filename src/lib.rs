@@ -18,6 +18,7 @@ pub mod quality;
 pub mod recorder;
 pub mod replay;
 pub mod robustness;
+pub mod sampling;
 pub mod session_study;
 pub mod session_transfer;
 pub mod speed;

@@ -875,11 +875,17 @@ pub fn touch_bars(quotes: &[Quote], bar_ms: i64) -> Vec<TouchBar> {
     if quotes.is_empty() || bar_ms <= 0 {
         return Vec::new();
     }
-    let t0 = quotes[0].time_ms / bar_ms * bar_ms;
+    // Audit fix: non-monotonic quotes used to cast a negative bar
+    // offset to a huge usize index and allocate without bound.
+    // Refuse the whole frame, matching ofi_bars' typed refusal.
+    if quotes.windows(2).any(|w| w[1].time_ms < w[0].time_ms) {
+        return Vec::new();
+    }
+    let t0 = quotes[0].time_ms.div_euclid(bar_ms) * bar_ms;
     let mut bars: Vec<TouchBar> = Vec::new();
     let mut prev = &quotes[0];
     for q in quotes {
-        let b = q.time_ms / bar_ms * bar_ms - t0;
+        let b = q.time_ms.div_euclid(bar_ms) * bar_ms - t0;
         let idx = b as usize / bar_ms as usize;
         while bars.len() <= idx {
             bars.push(TouchBar {
