@@ -459,7 +459,12 @@ pub fn flow_bars(trades: &[Trade], quotes: &[Quote], bar_ms: i64) -> Vec<FlowBar
     if trades.is_empty() || quotes.is_empty() || bar_ms <= 0 {
         return Vec::new();
     }
-    let t0 = quotes[0].time_ms / bar_ms * bar_ms;
+    // Audit fix: non-monotonic quotes made the bar count negative
+    // or wrapped through the usize cast. Refuse the whole frame.
+    if quotes.windows(2).any(|w| w[1].time_ms < w[0].time_ms) {
+        return Vec::new();
+    }
+    let t0 = quotes[0].time_ms.div_euclid(bar_ms) * bar_ms;
     let n = ((quotes.last().unwrap().time_ms - t0) / bar_ms + 1).max(1) as usize;
     let mut signed = vec![0.0; n];
     let mut mid = vec![f64::NAN; n];
