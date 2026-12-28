@@ -25,7 +25,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::evidence::sha256_hex;
-use crate::metrics::{FlowBar, Quote, Trade};
+use crate::metrics::{FlowBar, Quote, Trade, MAX_BARS};
 use crate::strategy::MmConfig;
 
 /// One estimator configuration: VPIN bucket count and window, OFI
@@ -452,9 +452,13 @@ pub fn shift_flow_bars(bars: &[FlowBar], shift_bars: isize) -> Vec<FlowBar> {
 
 /// Per-bar signed flow and midprice change on a fixed bar grid, with
 /// the same gap flags as the export path: a bar is flagged when it
-/// or the preceding bar had no observed quote, so rolling consumers
-/// restart at the gap instead of treating the outage as continuous
-/// time. Bars with no quotes carry the last observed mid forward.
+/// or the preceding bar had no observed quote, or when it contains
+/// an acquisition-segment boundary, so rolling consumers restart
+/// at the gap or resync instead of treating either as continuous
+/// time. The segment rule matches `bar_status` and the OFI reset:
+/// a resync that recovers inside one bar still moves the midprice
+/// by the whole book change, and that move is not price impact.
+/// Bars with no quotes carry the last observed mid forward.
 pub fn flow_bars(trades: &[Trade], quotes: &[Quote], bar_ms: i64) -> Vec<FlowBar> {
     if trades.is_empty() || quotes.is_empty() || bar_ms <= 0 {
         return Vec::new();
@@ -465,10 +469,15 @@ pub fn flow_bars(trades: &[Trade], quotes: &[Quote], bar_ms: i64) -> Vec<FlowBar
         return Vec::new();
     }
     let t0 = quotes[0].time_ms.div_euclid(bar_ms) * bar_ms;
-    let n = ((quotes.last().unwrap().time_ms - t0) / bar_ms + 1).max(1) as usize;
+    let span = (quotes.last().unwrap().time_ms as i128 - t0 as i128) / bar_ms as i128 + 1;
+    if span > MAX_BARS as i128 {
+        return Vec::new();
+    }
+    let n = span.max(1) as usize;
     let mut signed = vec![0.0; n];
     let mut mid = vec![f64::NAN; n];
     let mut obs = vec![false; n];
+    let mut boundary = vec![false; n];
     for t in trades {
         if t.time_ms < t0 {
             continue;
@@ -485,6 +494,14 @@ pub fn flow_bars(trades: &[Trade], quotes: &[Quote], bar_ms: i64) -> Vec<FlowBar
             obs[i] = true;
         }
     }
+    for w in quotes.windows(2) {
+        if w[1].segment != w[0].segment {
+            let i = ((w[1].time_ms - t0) / bar_ms) as usize;
+            if i < n {
+                boundary[i] = true;
+            }
+        }
+    }
     let mut last = f64::NAN;
     let mut out = Vec::new();
     for i in 0..n {
@@ -498,7 +515,7 @@ pub fn flow_bars(trades: &[Trade], quotes: &[Quote], bar_ms: i64) -> Vec<FlowBar
                 time_ms: t0 + i as i64 * bar_ms,
                 signed_vol: signed[i],
                 dmid: mid[i] - mid[i - 1],
-                gap_before: !obs[i] || !obs[i - 1],
+                gap_before: !obs[i] || !obs[i - 1] || boundary[i],
             });
         }
     }
