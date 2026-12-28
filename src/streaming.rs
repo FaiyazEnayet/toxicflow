@@ -663,18 +663,18 @@ impl StreamingEngine {
             }
             end_ms = end_ms.max(t.time_ms);
             if filled >= v - 1e-9 {
+                if done.len() >= MAX_BUCKETS_PER_EXPANSION {
+                    return Err(StreamError::UnrepresentableTrade {
+                        qty: t.qty,
+                        bucket_vol: v,
+                    });
+                }
                 done.push(Bucket {
                     time_ms: end_ms,
                     buy_vol: buy,
                     sell_vol: sell,
                     imbalance: (buy - sell).abs() / v,
                 });
-                if done.len() > MAX_BUCKETS_PER_EXPANSION {
-                    return Err(StreamError::UnrepresentableTrade {
-                        qty: t.qty,
-                        bucket_vol: v,
-                    });
-                }
                 buy = 0.0;
                 sell = 0.0;
                 filled = 0.0;
@@ -1714,5 +1714,20 @@ mod tests {
         }))
         .unwrap();
         assert_ne!(a.state_digest(), b.state_digest());
+    }
+
+    #[test]
+    fn bucket_expansion_cap_rejects_before_overflow_push() {
+        let cfg = StreamingConfig::new(1_000, 1.0, 5, 5).unwrap();
+        let mut engine = StreamingEngine::new(cfg).unwrap();
+        let before = engine.state_digest();
+        let err = engine.push(StreamEvent::Trade(Trade {
+            time_ms: 0,
+            price: 100.0,
+            qty: (MAX_BUCKETS_PER_EXPANSION + 1) as f64,
+            is_buyer_maker: false,
+        }));
+        assert!(matches!(err, Err(StreamError::UnrepresentableTrade { .. })));
+        assert_eq!(engine.state_digest(), before);
     }
 }
