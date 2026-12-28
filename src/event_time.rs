@@ -188,6 +188,8 @@ pub enum EventTimeError {
     },
     /// A timestamp could not be computed without overflowing i64.
     TimestampOverflow { time_ms: i64 },
+    /// The quote span implies more bars than the grid cap.
+    TooManyBars { bars: u64 },
 }
 
 impl From<BarError> for EventTimeError {
@@ -208,6 +210,7 @@ impl From<BarError> for EventTimeError {
             BarError::TimestampOverflow { time_ms } => {
                 EventTimeError::TimestampOverflow { time_ms }
             }
+            BarError::TooManyBars { bars } => EventTimeError::TooManyBars { bars },
         }
     }
 }
@@ -245,6 +248,9 @@ impl std::fmt::Display for EventTimeError {
             ),
             EventTimeError::TimestampOverflow { time_ms } => {
                 write!(f, "timestamp overflows i64 near {time_ms}")
+            }
+            EventTimeError::TooManyBars { bars } => {
+                write!(f, "bar grid of {bars} bars exceeds the cap")
             }
         }
     }

@@ -5,9 +5,9 @@ use futures_util::StreamExt;
 use tokio_tungstenite::tungstenite::Message;
 
 use toxicflow::metrics::{
-    kyle_lambda, ofi_bars, ofi_events, volume_buckets, vpin, FlowBar, LiveVpin, Quote, Trade,
+    kyle_lambda, ofi_bars, ofi_events, volume_buckets, vpin, LiveVpin, Trade,
 };
-use toxicflow::robustness::{kyle_lambda_robust, lambda_tail_summary};
+use toxicflow::robustness::{flow_bars, kyle_lambda_robust, lambda_tail_summary};
 use toxicflow::{evidence, online, predict, recorder, replay, speed, storage, strategy};
 
 /// Parse a strictly positive, finite float. The plain f64 parser
@@ -1187,51 +1187,6 @@ fn export_session(
     Ok(())
 }
 
-/// Per-bar signed flow and midprice change.
-fn flow_bars(trades: &[Trade], quotes: &[Quote], bar_ms: i64) -> Vec<FlowBar> {
-    if trades.is_empty() || quotes.is_empty() {
-        return Vec::new();
-    }
-    let t0 = quotes[0].time_ms / bar_ms * bar_ms;
-    let n = ((quotes.last().unwrap().time_ms - t0) / bar_ms + 1).max(1) as usize;
-    let mut signed = vec![0.0; n];
-    let mut mid = vec![f64::NAN; n];
-    let mut obs = vec![false; n];
-    for t in trades {
-        let i = ((t.time_ms - t0) / bar_ms) as usize;
-        if i < n {
-            signed[i] += t.signed_qty();
-        }
-    }
-    for q in quotes {
-        let i = ((q.time_ms - t0) / bar_ms) as usize;
-        if i < n {
-            mid[i] = q.mid();
-            obs[i] = true;
-        }
-    }
-    let mut last = f64::NAN;
-    let mut out = Vec::new();
-    for i in 0..n {
-        if mid[i].is_nan() {
-            mid[i] = last;
-        } else {
-            last = mid[i];
-        }
-        if i > 0 && !mid[i].is_nan() && !mid[i - 1].is_nan() {
-            out.push(FlowBar {
-                time_ms: t0 + i as i64 * bar_ms,
-                signed_vol: signed[i],
-                dmid: mid[i] - mid[i - 1],
-                // N2: flag carried bars and the first bar after a
-                // hole, so rolling consumers can restart at the gap
-                // instead of treating the outage as continuous time.
-                gap_before: !obs[i] || !obs[i - 1],
-            });
-        }
-    }
-    out
-}
 /// Live terminal dashboard: rolling VPIN, touch imbalance, midprice.
 /// Ctrl-C to stop.
 async fn live_dashboard(symbol: &str) -> Result<(), Box<dyn Error>> {

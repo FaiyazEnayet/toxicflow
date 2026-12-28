@@ -24,4 +24,5 @@ pub mod session_transfer;
 pub mod speed;
 pub mod storage;
 pub mod strategy;
+pub mod streaming;
 pub mod sweep;

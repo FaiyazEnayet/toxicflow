@@ -93,6 +93,15 @@ pub struct Bucket {
 /// list would silently report a VPIN over the wrong volume.
 pub const MAX_BUCKETS_PER_EXPANSION: usize = 1_000_000;
 
+/// Largest number of bars one bar-grid computation may materialize.
+/// A quote span that implies more bars than this at the requested
+/// bar size (for example two quotes a year apart on a 1 ms grid)
+/// is refused instead of allocating without bound: `ofi_bars`
+/// returns `BarError::TooManyBars`, and the `Vec`-returning bar
+/// builders return no bars. Real sessions sit orders of magnitude
+/// below the cap (a 4 h session on 1 s bars is 14,400 bars).
+pub const MAX_BARS: usize = 1_000_000;
+
 /// True when a bucket volume is large enough for the splitter's
 /// completion test to mean anything. Completion is
 /// `filled >= bucket_vol - 1e-9`, so a bucket at or below 1e-9 would
@@ -455,8 +464,20 @@ pub fn bar_status(quotes: &[Quote], bar_ms: i64) -> Vec<BarStatus> {
     if quotes.is_empty() || bar_ms <= 0 {
         return Vec::new();
     }
-    let t0 = quotes[0].time_ms / bar_ms * bar_ms;
-    let n = ((quotes.last().unwrap().time_ms - t0) / bar_ms + 1).max(1) as usize;
+    // Audit fix: non-monotonic quotes silently produced a grid
+    // sized by the last quote alone, dropping later bars and
+    // misreporting ages. Refuse the whole frame, as the other bar
+    // builders do. Alignment is Euclidean, matching ofi_bars and
+    // touch_bars on negative timestamps.
+    if quotes.windows(2).any(|w| w[1].time_ms < w[0].time_ms) {
+        return Vec::new();
+    }
+    let t0 = quotes[0].time_ms.div_euclid(bar_ms) * bar_ms;
+    let span = (quotes.last().unwrap().time_ms as i128 - t0 as i128) / bar_ms as i128 + 1;
+    if span > MAX_BARS as i128 {
+        return Vec::new();
+    }
+    let n = span.max(1) as usize;
     let mut observed = vec![false; n];
     for q in quotes {
         let idx = ((q.time_ms - t0) / bar_ms) as usize;
@@ -629,7 +650,14 @@ fn drop_bar(
 /// constant flow at 0.1, at 0.2, and at 1e6 all return `None`,
 /// while a genuinely varying series, including one varying around
 /// a large offset, clears the guard by orders of magnitude.
-fn ols_from_sums(n: usize, sx: f64, sy: f64, sxx: f64, sxy: f64, syy: f64) -> Option<(f64, f64)> {
+pub(crate) fn ols_from_sums(
+    n: usize,
+    sx: f64,
+    sy: f64,
+    sxx: f64,
+    sxy: f64,
+    syy: f64,
+) -> Option<(f64, f64)> {
     if n < 10 {
         return None;
     }
@@ -669,24 +697,32 @@ pub fn ofi_events(quotes: &[Quote]) -> Vec<f64> {
             out.push(0.0);
             continue;
         }
-        let mut e = 0.0;
-        if q.bid_px > p.bid_px {
-            e += q.bid_sz;
-        } else if q.bid_px < p.bid_px {
-            e -= p.bid_sz;
-        } else {
-            e += q.bid_sz - p.bid_sz;
-        }
-        if q.ask_px < p.ask_px {
-            e -= q.ask_sz;
-        } else if q.ask_px > p.ask_px {
-            e += p.ask_sz;
-        } else {
-            e -= q.ask_sz - p.ask_sz;
-        }
-        out.push(e);
+        out.push(ofi_event(p, q));
     }
     out
+}
+
+/// Cont-Kukanov-Stoikov OFI contribution of one quote against its
+/// predecessor inside the same segment. Shared by the batch
+/// `ofi_events` and the streaming engine so both paths book
+/// identical flow for identical quotes.
+pub(crate) fn ofi_event(p: &Quote, q: &Quote) -> f64 {
+    let mut e = 0.0;
+    if q.bid_px > p.bid_px {
+        e += q.bid_sz;
+    } else if q.bid_px < p.bid_px {
+        e -= p.bid_sz;
+    } else {
+        e += q.bid_sz - p.bid_sz;
+    }
+    if q.ask_px < p.ask_px {
+        e -= q.ask_sz;
+    } else if q.ask_px > p.ask_px {
+        e += p.ask_sz;
+    } else {
+        e -= q.ask_sz - p.ask_sz;
+    }
+    e
 }
 
 /// One OFI bar: (bar start ms, OFI sum, last mid, last spread, last
@@ -719,6 +755,9 @@ pub enum BarError {
     /// A bar timestamp could not be computed without overflowing or
     /// underflowing i64.
     TimestampOverflow { time_ms: i64 },
+    /// The quote span implies more bars than `MAX_BARS` at this bar
+    /// size; materializing the grid would allocate without bound.
+    TooManyBars { bars: u64 },
 }
 
 impl std::fmt::Display for BarError {
@@ -742,6 +781,9 @@ impl std::fmt::Display for BarError {
             ),
             BarError::TimestampOverflow { time_ms } => {
                 write!(f, "bar timestamp overflows i64 near {time_ms}")
+            }
+            BarError::TooManyBars { bars } => {
+                write!(f, "bar grid of {bars} bars exceeds the cap")
             }
         }
     }
@@ -801,12 +843,17 @@ pub fn ofi_bars(quotes: &[Quote], events: &[f64], bar_ms: i64) -> Result<Vec<Ofi
             });
         }
     }
-    let t0 = quotes[0].time_ms / bar_ms * bar_ms;
+    // Euclidean alignment: truncation toward zero put negative
+    // timestamps on a different grid than touch_bars, flow_bars
+    // and the sampling boundaries, so series that claim to share
+    // the ofi_bars grid disagreed before the epoch. Positive
+    // timestamps, including every recorded session, are unchanged.
+    let t0 = quotes[0].time_ms.div_euclid(bar_ms) * bar_ms;
     let mut bars: Vec<OfiBar> = Vec::new();
     let mut prev = &quotes[0];
     let mut prev_idx: Option<usize> = None;
     for (q, e) in quotes.iter().zip(events.iter()) {
-        let bar_start = q.time_ms / bar_ms * bar_ms;
+        let bar_start = q.time_ms.div_euclid(bar_ms) * bar_ms;
         let offset = bar_start
             .checked_sub(t0)
             .ok_or(BarError::TimestampOverflow { time_ms: q.time_ms })?;
@@ -814,6 +861,11 @@ pub fn ofi_bars(quotes: &[Quote], events: &[f64], bar_ms: i64) -> Result<Vec<Ofi
             return Err(BarError::TimestampOverflow { time_ms: q.time_ms });
         }
         let idx = (offset / bar_ms) as usize;
+        if idx >= MAX_BARS {
+            return Err(BarError::TooManyBars {
+                bars: idx as u64 + 1,
+            });
+        }
         while bars.len() <= idx {
             let bar_time = t0
                 .checked_add(
@@ -887,6 +939,9 @@ pub fn touch_bars(quotes: &[Quote], bar_ms: i64) -> Vec<TouchBar> {
     for q in quotes {
         let b = q.time_ms.div_euclid(bar_ms) * bar_ms - t0;
         let idx = b as usize / bar_ms as usize;
+        if idx >= MAX_BARS {
+            return Vec::new();
+        }
         while bars.len() <= idx {
             bars.push(TouchBar {
                 time_ms: t0 + bars.len() as i64 * bar_ms,
@@ -910,7 +965,7 @@ pub fn touch_bars(quotes: &[Quote], bar_ms: i64) -> Vec<TouchBar> {
 /// (microprice - mid) / spread for one quote; 0 when the spread or
 /// the touch depth is zero, so a crossed or empty book never yields
 /// a garbage ratio.
-fn micro_disp(q: &Quote) -> f64 {
+pub(crate) fn micro_disp(q: &Quote) -> f64 {
     let tot = q.bid_sz + q.ask_sz;
     let spread = q.spread();
     if tot == 0.0 || spread == 0.0 {
