@@ -3,7 +3,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use toxicflow::metrics::{ofi_event as rust_ofi_event, BarError, Quote, Trade};
+use toxicflow::metrics::{ofi_events, BarError, Quote, Trade};
 use toxicflow::streaming::{
     verify_parity as rust_verify_parity, BucketOutput as RustBucketOutput,
     FinalizedBar as RustFinalizedBar, ParityReport as RustParityReport, StreamError, StreamEvent,
@@ -412,39 +412,6 @@ impl PyStreamingEngine {
         Ok(bars)
     }
 
-    fn simulate_bucket_split(
-        &self,
-        py: Python<'_>,
-        time_ms: i64,
-        price: f64,
-        qty: f64,
-        is_buyer_maker: bool,
-    ) -> PyResult<(Vec<Py<PyBucketOutput>>, f64, f64, f64, i64)> {
-        let t = Trade {
-            time_ms,
-            price,
-            qty,
-            is_buyer_maker,
-        };
-        let (done, buy, sell, filled, end_ms) = self
-            .inner
-            .simulate_bucket_split(&t)
-            .map_err(stream_err_to_py)?;
-        let mut buckets = Vec::with_capacity(done.len());
-        for (i, b) in done.into_iter().enumerate() {
-            let bo = PyBucketOutput {
-                bucket_index: self.inner.buckets_completed() + i as u64,
-                time_ms: b.time_ms,
-                buy_vol: b.buy_vol,
-                sell_vol: b.sell_vol,
-                imbalance: b.imbalance,
-                vpin: 0.0,
-            };
-            buckets.push(Py::new(py, bo)?);
-        }
-        Ok((buckets, buy, sell, filled, end_ms))
-    }
-
     fn advance_watermark(&mut self, py: Python<'_>, watermark_ms: i64) -> PyResult<Vec<PyObject>> {
         let outs = self
             .inner
@@ -666,7 +633,7 @@ fn ofi_event(
         ask_sz,
         segment: 0,
     };
-    rust_ofi_event(&p, &q)
+    ofi_events(&[p, q])[1]
 }
 
 #[pyfunction]

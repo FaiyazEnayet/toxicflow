@@ -36,22 +36,19 @@ def test_verify_parity_within_1e_12():
     assert report.max_vpin_diff <= 1e-12
 
 
-def test_streaming_engine_matches_sweep_ofi_and_purity():
+def test_streaming_engine_matches_sweep_ofi_and_bucket_split():
     trades, quotes = make_fixture(200)
     cfg = tf.StreamingConfig(bar_ms=1000, bucket_vol=1.5, vpin_window=10, lambda_window=20)
     engine = tf.StreamingEngine(cfg)
 
-    digest_before = engine.state_digest()
-    buckets, buy, sell, filled, end_ms = engine.simulate_bucket_split(1000, 100.0, 3.25, False)
+    buckets = engine.push_trade(1000, 100.0, 3.25, False)
     assert len(buckets) == 2
-    assert abs(filled - 0.25) <= 1e-12
-    assert abs(buy - 0.25) <= 1e-12
-    assert abs(sell - 0.0) <= 1e-12
-    assert end_ms == 1000
-    assert engine.state_digest() == digest_before
+    assert engine.buckets_completed() == 2
+    assert abs(engine.partial_bucket_fill() - 0.25) <= 1e-12
 
-    bars = engine.push_quotes_numpy(*quotes)
-    fin = engine.finish()
+    bar_engine = tf.StreamingEngine(cfg)
+    bars = bar_engine.push_quotes_numpy(*quotes)
+    fin = bar_engine.finish()
     all_bars = bars + [o for o in fin if isinstance(o, tf.FinalizedBar)]
 
     cache = tf.SweepIntermediates.from_arrays(*trades, *quotes)

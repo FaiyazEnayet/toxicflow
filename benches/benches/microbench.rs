@@ -1,7 +1,5 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
-use toxicflow::metrics::{
-    kyle_lambda, ofi_event, ofi_events, volume_buckets, vpin, Quote, Trade,
-};
+use toxicflow::metrics::{kyle_lambda, ofi_events, volume_buckets, vpin, Quote, Trade};
 use toxicflow::robustness::flow_bars;
 use toxicflow::streaming::{StreamEvent, StreamingConfig, StreamingEngine};
 use toxicflow::sweep::{run_sweep, SweepGrid, SweepIntermediates};
@@ -40,10 +38,9 @@ fn deterministic_session(n_events: usize) -> (Vec<Trade>, Vec<Quote>) {
     (trades, quotes)
 }
 
-fn bench_simulate_bucket_split(c: &mut Criterion) {
+fn bench_bucket_split(c: &mut Criterion) {
     let cfg = StreamingConfig::new(1_000, 1.0, 50, 50).expect("valid config");
-    let engine = StreamingEngine::new(cfg).expect("engine");
-    let mut group = c.benchmark_group("simulate_bucket_split");
+    let mut group = c.benchmark_group("bucket_split");
 
     let single = Trade {
         time_ms: 1_000,
@@ -52,7 +49,10 @@ fn bench_simulate_bucket_split(c: &mut Criterion) {
         is_buyer_maker: false,
     };
     group.bench_function("single_partial", |b| {
-        b.iter(|| engine.simulate_bucket_split(black_box(&single)))
+        b.iter(|| {
+            let mut engine = StreamingEngine::new(cfg).expect("engine");
+            black_box(engine.push(StreamEvent::Trade(black_box(single))))
+        })
     });
 
     for mult in [2usize, 10, 50] {
@@ -65,7 +65,12 @@ fn bench_simulate_bucket_split(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("straddle_buckets", mult),
             &straddle,
-            |b, t| b.iter(|| engine.simulate_bucket_split(black_box(t))),
+            |b, t| {
+                b.iter(|| {
+                    let mut engine = StreamingEngine::new(cfg).expect("engine");
+                    black_box(engine.push(StreamEvent::Trade(black_box(*t))))
+                })
+            },
         );
     }
     group.finish();
@@ -75,10 +80,9 @@ fn bench_ofi_updates(c: &mut Criterion) {
     let (_, quotes) = deterministic_session(2_000);
     let mut group = c.benchmark_group("ofi");
 
-    let prev = quotes[0];
-    let curr = quotes[1];
-    group.bench_function("ofi_event_single", |b| {
-        b.iter(|| ofi_event(black_box(&prev), black_box(&curr)))
+    let pair = [quotes[0], quotes[1]];
+    group.bench_function("ofi_pair", |b| {
+        b.iter(|| ofi_events(black_box(&pair)))
     });
 
     group.bench_function("ofi_events_2000", |b| {
@@ -151,7 +155,7 @@ fn bench_sweep_paths(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    bench_simulate_bucket_split,
+    bench_bucket_split,
     bench_ofi_updates,
     bench_streaming_engine,
     bench_sweep_paths

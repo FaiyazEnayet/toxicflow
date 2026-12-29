@@ -1,8 +1,8 @@
-use toxicflow::metrics::{ofi_event, ofi_events, Quote, Trade};
-use toxicflow::streaming::{StreamingConfig, StreamingEngine};
+use toxicflow::metrics::{ofi_events, Quote, Trade};
+use toxicflow::streaming::{verify_parity, StreamEvent, StreamingConfig, StreamingEngine};
 
 #[test]
-fn ofi_event_matches_ofi_events_within_1e_12() {
+fn ofi_events_match_cks_formula_within_1e_12() {
     let quotes = vec![
         Quote {
             time_ms: 0,
@@ -39,35 +39,47 @@ fn ofi_event_matches_ofi_events_within_1e_12() {
     ];
     let batch = ofi_events(&quotes);
     assert!((batch[0] - 0.0).abs() <= 1e-12);
-    assert!((ofi_event(&quotes[0], &quotes[1]) - batch[1]).abs() <= 1e-12);
-    assert!((ofi_event(&quotes[1], &quotes[2]) - batch[2]).abs() <= 1e-12);
+    assert!((batch[1] - 2.5).abs() <= 1e-12);
     // Segment boundary resets OFI in batch path.
     assert!((batch[3] - 0.0).abs() <= 1e-12);
 }
 
 #[test]
-fn simulate_bucket_split_is_pure_and_exact() {
+fn bucket_split_and_parity_are_exact() {
     let cfg = StreamingConfig::new(1_000, 1.0, 10, 10).unwrap();
-    let engine = StreamingEngine::new(cfg).unwrap();
-    let digest_before = engine.state_digest();
-
+    let mut engine = StreamingEngine::new(cfg).unwrap();
     let trade = Trade {
         time_ms: 1_500,
         price: 100.0,
         qty: 3.25,
         is_buyer_maker: false,
     };
-    let (done, buy, sell, filled, end_ms) = engine.simulate_bucket_split(&trade).unwrap();
-    assert_eq!(done.len(), 3);
-    for b in &done {
-        assert!((b.buy_vol - 1.0).abs() <= 1e-12);
-        assert!((b.sell_vol - 0.0).abs() <= 1e-12);
-        assert!((b.imbalance - 1.0).abs() <= 1e-12);
-        assert_eq!(b.time_ms, 1_500);
-    }
-    assert!((buy - 0.25).abs() <= 1e-12);
-    assert!((sell - 0.0).abs() <= 1e-12);
-    assert!((filled - 0.25).abs() <= 1e-12);
-    assert_eq!(end_ms, 1_500);
-    assert_eq!(engine.state_digest(), digest_before);
+    let out = engine.push(StreamEvent::Trade(trade)).unwrap();
+    assert_eq!(out.len(), 3);
+    assert_eq!(engine.buckets_completed(), 3);
+    assert!((engine.partial_bucket_fill() - 0.25).abs() <= 1e-12);
+
+    let quotes = vec![
+        Quote {
+            time_ms: 1_000,
+            bid_px: 100.0,
+            bid_sz: 2.0,
+            ask_px: 100.1,
+            ask_sz: 3.0,
+            segment: 0,
+        },
+        Quote {
+            time_ms: 2_000,
+            bid_px: 100.05,
+            bid_sz: 2.0,
+            ask_px: 100.15,
+            ask_sz: 3.0,
+            segment: 0,
+        },
+    ];
+    let report = verify_parity(&[trade], &quotes, cfg).unwrap();
+    assert!(report.ok(), "mismatch: {:?}", report.first_mismatch);
+    assert!(report.max_ofi_diff <= 1e-12);
+    assert!(report.max_bucket_diff <= 1e-12);
+    assert!(report.max_vpin_diff <= 1e-12);
 }
