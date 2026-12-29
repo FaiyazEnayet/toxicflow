@@ -1,0 +1,15 @@
+[package]
+name = "toxicflow-py"
+version = "1.5.0"
+edition = "2021"
+description = "Python bindings for toxicflow streaming engine and reusable sweep intermediates."
+license = "Apache-2.0"
+
+[lib]
+name = "_toxicflow"
+crate-type = ["cdylib"]
+
+[dependencies]
+toxicflow = { path = "../.." }
+pyo3 = { version = "0.23", features = ["extension-module"] }
+numpy = "0.23"

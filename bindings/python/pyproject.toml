@@ -1,0 +1,24 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "toxicflow"
+version = "1.5.0"
+description = "CPU-first Python bindings for toxicflow order-flow toxicity measurement and reusable sweep intermediates."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.maturin]
+python-source = "python"
+module-name = "toxicflow._toxicflow"
+features = ["pyo3/extension-module"]
