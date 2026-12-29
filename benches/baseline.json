@@ -1,0 +1,81 @@
+{
+  "tool": "criterion-0.5.1",
+  "rustc": "1.101.0",
+  "config": {
+    "warm_up_time_s": 1,
+    "measurement_time_s": 2,
+    "sample_size": 20
+  },
+  "benchmarks": {
+    "ofi/ofi_event_single": {
+      "mean_ns": 1.4076,
+      "mean_ci_low_ns": 1.3712,
+      "mean_ci_high_ns": 1.4515,
+      "median_ns": 1.3625,
+      "std_dev_ns": 0.0949
+    },
+    "ofi/ofi_events_2000": {
+      "mean_ns": 6131.5256,
+      "mean_ci_low_ns": 6072.5635,
+      "mean_ci_high_ns": 6186.6614,
+      "median_ns": 6165.3955,
+      "std_dev_ns": 133.5452
+    },
+    "simulate_bucket_split/single_partial": {
+      "mean_ns": 7.046,
+      "mean_ci_low_ns": 7.0013,
+      "mean_ci_high_ns": 7.091,
+      "median_ns": 7.06,
+      "std_dev_ns": 0.1057
+    },
+    "simulate_bucket_split/straddle_buckets/10": {
+      "mean_ns": 154.4865,
+      "mean_ci_low_ns": 153.3189,
+      "mean_ci_high_ns": 155.5635,
+      "median_ns": 155.8927,
+      "std_dev_ns": 2.6341
+    },
+    "simulate_bucket_split/straddle_buckets/2": {
+      "mean_ns": 29.051,
+      "mean_ci_low_ns": 28.816,
+      "mean_ci_high_ns": 29.3158,
+      "median_ns": 28.9003,
+      "std_dev_ns": 0.5881
+    },
+    "simulate_bucket_split/straddle_buckets/50": {
+      "mean_ns": 746.3766,
+      "mean_ci_low_ns": 740.6391,
+      "mean_ci_high_ns": 753.7189,
+      "median_ns": 745.396,
+      "std_dev_ns": 15.4152
+    },
+    "streaming_push_2000_events": {
+      "mean_ns": 73278.6538,
+      "mean_ci_low_ns": 72819.0091,
+      "mean_ci_high_ns": 73757.6921,
+      "median_ns": 73311.4483,
+      "std_dev_ns": 1102.5426
+    },
+    "sweep/run_sweep_cached_13_points": {
+      "mean_ns": 267102.3782,
+      "mean_ci_low_ns": 265928.8764,
+      "mean_ci_high_ns": 268299.2358,
+      "median_ns": 267000.7396,
+      "std_dev_ns": 2793.565
+    },
+    "sweep/run_sweep_direct_13_points": {
+      "mean_ns": 165736.891,
+      "mean_ci_low_ns": 164496.4896,
+      "mean_ci_high_ns": 167004.4568,
+      "median_ns": 165487.4988,
+      "std_dev_ns": 2947.3154
+    },
+    "sweep/sweep_intermediates_build_2000": {
+      "mean_ns": 194374.1718,
+      "mean_ci_low_ns": 193263.2446,
+      "mean_ci_high_ns": 195314.9626,
+      "median_ns": 195275.795,
+      "std_dev_ns": 2415.2093
+    }
+  }
+}
