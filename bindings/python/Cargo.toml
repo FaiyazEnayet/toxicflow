@@ -4,6 +4,8 @@ version = "1.5.0"
 edition = "2021"
 description = "Python bindings for toxicflow streaming engine and reusable sweep intermediates."
 license = "Apache-2.0"
+repository = "https://github.com/FaiyazEnayet/toxicflow"
+readme = "README.md"
 
 [lib]
 name = "_toxicflow"
