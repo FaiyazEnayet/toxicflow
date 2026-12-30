@@ -2,7 +2,7 @@
 
 CPU-first PyO3/maturin bindings for `toxicflow` exposing `StreamingEngine`, `StreamingConfig`, `SweepIntermediates`, `ofi_event`, and `verify_parity` with NumPy array inputs.
 
-This package is measurement-only (Apache-2.0) and prepared for local development and wheel builds without publishing to PyPI.
+This package is measurement-only and licensed under Apache-2.0.
 
 ## Build and test locally
 
@@ -11,6 +11,19 @@ cd bindings/python
 pip install maturin numpy pytest
 maturin develop --release
 pytest -v
+```
+
+## Build wheels and publish
+
+```bash
+cd bindings/python
+maturin build --release
+```
+
+When ready to publish to PyPI with your own token:
+
+```bash
+cd bindings/python && maturin publish --release
 ```
 
 ## Quick example
