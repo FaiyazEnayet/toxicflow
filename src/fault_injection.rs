@@ -375,6 +375,12 @@ pub fn digest_touch_quotes(quotes: &[TouchQuote]) -> String {
 /// record one observation per event. A gap forces an immediate resync
 /// from the reference snapshot at the gap event, mirroring the
 /// recorder fetching a fresh snapshot after a resync.
+/// Public wrapper exposing the production sync replay for canonical L2
+/// adapter parity checks across JSONL, Parquet, and Arrow IPC inputs.
+pub fn replay_delivered_stream(stream: &CleanStream, delivered: &[DepthEvent]) -> Vec<Observation> {
+    replay(stream, delivered)
+}
+
 fn replay(stream: &CleanStream, delivered: &[DepthEvent]) -> Vec<Observation> {
     let mut sync = BookSync::new();
     let mut quotes = Vec::new();
