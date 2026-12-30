@@ -1,6 +1,7 @@
 //! toxicflow: order-flow toxicity on free crypto data.
 
 pub mod booksync;
+pub mod canonical_l2;
 pub mod direction;
 pub mod direction_manifest;
 pub mod event_time;
