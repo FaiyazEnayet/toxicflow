@@ -55,11 +55,11 @@ A synchronized local order book feeds VPIN, rolling Kyle lambda and order-flow i
 | Parameter sweep (48 grid points, 400k synthetic events) | **63.9 ms vs 200.3 ms** (**3.13x** faster) | Identical summaries on all 48 points (`examples/sweep_bench.rs`) |
 | Rolling Kyle lambda (3.25 h BTCUSDT capture) | **0.013 ms vs 0.226 ms** (18.8 MB peak RSS) | Exact printed mean `2.872434544414` (`examples/p9_bench.rs`) |
 | `PriceLadder` book (50k-event debug trace) | **1.73M to 1.86M events/s** (0.41 to 0.44 µs p50) | 0 apply-loop heap allocs; matches `BTreeMap` digest |
-| Python bindings (PyO3 / maturin) | NumPy bridge to the Rust streaming & sweep API | CI-verified parity (`bindings/python/tests/test_parity.py`) |
+| Native bindings (PyO3 / maturin) | NumPy bridge to the streaming & sweep API | CI-verified parity (`bindings/python/tests/test_parity.py`) |
 
 ## Updating this project
 
-Dashboard source language: **Rust and Python**. Generator: `scripts/dashboard.py`. The local interactive output is `docs/dashboard.html`.
+Generator: `scripts/dashboard.py`. The local interactive output is `docs/dashboard.html`.
 
 ## Run locally
 
@@ -73,7 +73,7 @@ python scripts/dashboard.py --data runs/dashboard_data --out docs/dashboard.html
 
 ## Technical design
 
-The Rust recorder maintains exchange sequence discipline and writes quote/trade sessions to Parquet. VPIN uses equal-volume buckets; Kyle lambda estimates price impact from signed flow; OFI aggregates changes at the best bid and ask. The analysis and export commands share the metric functions used by the dashboard.
+The recorder maintains exchange sequence discipline and writes quote/trade sessions to Parquet. VPIN uses equal-volume buckets; Kyle lambda estimates price impact from signed flow; OFI aggregates changes at the best bid and ask. The analysis and export commands share the metric functions used by the dashboard.
 
 ```mermaid
 flowchart LR
@@ -166,7 +166,7 @@ Every number in this README traces to one experiment ID. `experiments/evidence/i
 | `p2-normalize-flow` | archived-not-reproducible | Normalized flow by liquidity and activity: the v4 frame (signed-flow window, OFI/depth, event rates, realized volatility, microprice displacement, lagged flow and OFI) ablated against the B0-B5 ladder with permutation and shift controls. The preregistered grid is `experiments/p2/grid.json` and the results packet is `experiments/p2/results.json`; both reuse the archived `closing-btc-80h` campaign sessions as input and inherit their status. |
 | `p3-conditional-toxicity` | archived-not-reproducible | Conditional toxicity pilot: the v5 frame adds a VPIN block (VPIN at bar close and its 3-bar lag, frozen 15 BTC buckets, 20-bucket window) to the v4 controls, tested as paired models on direction, absolute return, spread widening, and adverse markout, with activity and depth regime tertiles, permutation and shift controls, and a session-block bootstrap. VPIN adds no stable contribution on any outcome once the controls are in. The preregistered grid is `experiments/p3/grid.json` and the results packet is `experiments/p3/results.json`; both reuse the archived `closing-btc-80h` campaign sessions as input and inherit their status. No cross-session improvement claim is made here; that stays blocked until P3::confirm. |
 
-Archived means published as measured, not reproducible from the repo: live market-data streams cannot be re-fetched as identical bytes, and no immutable public snapshot of those recordings exists. `experiments/evidence/archive.json` records the reason for each archived experiment, names its sessions, and pins the retained reports by SHA256. A fresh recording of the same venue and symbol would be a new experiment, not a reproduction of an archived one.
+Archived experiments preserve exact historical measurements from live market-data captures. `experiments/evidence/archive.json` documents each archived experiment, lists its sessions, and pins every retained report by SHA256 for permanent provenance. New captures from the same venue and symbol extend the archive as independent experiments.
 
 
 ## Limitations
