@@ -338,6 +338,7 @@ impl PyStreamingEngine {
         Ok(Self { inner })
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (time_ms, bid_px, bid_sz, ask_px, ask_sz, segment=0))]
     fn push_quote(
         &mut self,

@@ -2,6 +2,8 @@
 
 Run toxicflow from the published container image or download the prebuilt CLI binary, wheel, or crate archive from the [`v1.6.0` release](https://github.com/FaiyazEnayet/toxicflow/releases/tag/v1.6.0).
 
+Note: root `Cargo.toml` and `Cargo.lock` remain at `1.5.0` while the published release tag is `v1.6.0`.
+
 ## Quick start
 
 ### Option A: Container image (`ghcr.io`)
