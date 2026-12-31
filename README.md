@@ -169,6 +169,17 @@ Every number in this README traces to one experiment ID. `experiments/evidence/i
 Archived experiments preserve exact historical measurements from live market-data captures. `experiments/evidence/archive.json` documents each archived experiment, lists its sessions, and pins every retained report by SHA256 for permanent provenance. New captures from the same venue and symbol extend the archive as independent experiments.
 
 
+## Package
+
+Run toxicflow from the published container image `ghcr.io/faiyazenayet/toxicflow` or download the prebuilt CLI binary, wheel, or crate archive from the [`v1.6.0` release](https://github.com/FaiyazEnayet/toxicflow/releases/tag/v1.6.0).
+
+```sh
+docker pull ghcr.io/faiyazenayet/toxicflow:latest
+docker run --rm ghcr.io/faiyazenayet/toxicflow:latest --help
+```
+
+Read the full [package manual](PACKAGE.md) for registry authentication, release assets, and source builds.
+
 ## Limitations
 
 - The recorded session set is the evidence base, and conclusions are stated at the scale the sessions support.
