@@ -17,19 +17,6 @@
 
 Toxicflow records exchange order flow, reconstructs market state, tests whether liquidity signals carry useful short-horizon information, and traces how the mid-price responds to order-flow shocks over the seconds after they land. It captures crypto order books and trades accurately, then measures whether buying and selling pressure looks informed or harmful to other traders. Every signal is measured on real exchange data, using purged walk-forward evaluation, calibration checks, and baseline comparisons.
 
-### Engine Performance & Parity
-
-| Workload | Measured latency / throughput | Parity & source |
-| :--- | :--- | :--- |
-| Single OFI update | **1.41 ns** mean (1.36 ns median) | Criterion microbench (`benches/baseline.json`) |
-| 2,000-event streaming batch | **73.3 µs** mean (73.3 µs median) | Criterion microbench (`benches/baseline.json`) |
-| Streaming vs batch recompute (400k synthetic events) | **129.2 ms vs 7,119.9 ms** (**55.09x** faster) | Exact batch parity asserted (`examples/streaming_bench.rs`) |
-| Parameter sweep (48 grid points, 400k synthetic events) | **63.9 ms vs 200.3 ms** (**3.13x** faster) | Identical summaries on all 48 points (`examples/sweep_bench.rs`) |
-| Rolling Kyle lambda (3.25 h BTCUSDT capture) | **0.013 ms vs 0.226 ms** (18.8 MB peak RSS) | Exact printed mean `2.872434544414` (`examples/p9_bench.rs`) |
-| `PriceLadder` book (50k-event debug trace) | **1.73M to 1.86M events/s** (0.41 to 0.44 µs p50) | 0 apply-loop heap allocs; matches `BTreeMap` digest |
-| Python bindings (PyO3 / maturin) | NumPy bridge to the Rust streaming & sweep API | CI-verified parity (`bindings/python/tests/test_parity.py`) |
-
-
 <p align="center"><a href="https://faiyazenayet.github.io/toxicflow/docs/dashboard.html"><img src="docs/demo.gif?v=overview-20261112" alt="Toxicflow demo"></a></p>
 
 The dashboard presents every result against its baseline, so diagnostics and measured outcomes read side by side.
@@ -56,6 +43,19 @@ A synchronized local order book feeds VPIN, rolling Kyle lambda and order-flow i
 | Toy market-making PnL | Open -14.51; toxicity-gated -3.58 |
 | Price response to a 1 SD OFI shock | +0.10 bps in the shock bar, +0.22 bps at 60 s, +0.14 bps at 300 s (main session, inclusive baseline); the empirical response curves are the reported result, and no adjustment time constant is claimed for any of the 6 recorded sessions |
 | Conclusion | Results stand as measured in this session; the November 2026 recording campaign (20 x 4 h BTCUSDT sessions) is reported below, and the registered confirmation study tests the direction question on those campaign slots |
+
+
+## Engine performance and parity
+
+| Workload | Measured latency / throughput | Parity & source |
+| :--- | :--- | :--- |
+| Single OFI update | **1.41 ns** mean (1.36 ns median) | Criterion microbench (`benches/baseline.json`) |
+| 2,000-event streaming batch | **73.3 µs** mean (73.3 µs median) | Criterion microbench (`benches/baseline.json`) |
+| Streaming vs batch recompute (400k synthetic events) | **129.2 ms vs 7,119.9 ms** (**55.09x** faster) | Exact batch parity asserted (`examples/streaming_bench.rs`) |
+| Parameter sweep (48 grid points, 400k synthetic events) | **63.9 ms vs 200.3 ms** (**3.13x** faster) | Identical summaries on all 48 points (`examples/sweep_bench.rs`) |
+| Rolling Kyle lambda (3.25 h BTCUSDT capture) | **0.013 ms vs 0.226 ms** (18.8 MB peak RSS) | Exact printed mean `2.872434544414` (`examples/p9_bench.rs`) |
+| `PriceLadder` book (50k-event debug trace) | **1.73M to 1.86M events/s** (0.41 to 0.44 µs p50) | 0 apply-loop heap allocs; matches `BTreeMap` digest |
+| Python bindings (PyO3 / maturin) | NumPy bridge to the Rust streaming & sweep API | CI-verified parity (`bindings/python/tests/test_parity.py`) |
 
 ## Updating this project
 
